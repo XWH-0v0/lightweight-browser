@@ -113,7 +113,7 @@
 
 ### 4.3 壳技术栈（我的调用）
 
-**C# / .NET 8 + WPF**，自包含发布；WebView2 SDK（NuGet）+ libmpv（P/Invoke）。
+**C# / .NET 10 LTS + WPF**，自包含发布；WebView2 SDK（NuGet）+ libmpv（P/Invoke）。（2026-12-10 修订：原定 .NET 8，因其已于 2026-11 停止支持、本机已装 SDK 10.0.404 与 .NET 10 桌面运行时，改为 .NET 10 LTS。）
 - 理由：WebView2 全量 API 一等公民访问（内存治理是本项目的命脉）；libmpv 互操作 trivial；WPF 成熟稳定、开发速度最快（个人+AI 辅助）；Bili.Copilot 已验证 Windows 原生壳+libmpv 路线。
 - 代价与对策：自包含安装包 ~70–100MB（仍远小于 Electron）；WPF airspace 问题（原生 HWND 上不能叠 WPF 控件）→ 用"壳自有分栏布局"绕开（见 §5.3），播放控件用 mpv 内置 OSC/uosc，不做 WPF 叠加层。
 - 备选（builder 可重议）：WinUI3（更现代但打包/坑多）、Rust+webview2-com（更轻但开发慢）。
@@ -123,7 +123,7 @@
 ### 5.0 总体结构
 
 ```
-Skiff.exe（WPF 壳，.NET 8 自包含，单实例）
+Skiff.exe（WPF 壳，.NET 10 自包含，单实例）
 ├─ UI：标签条 / 地址栏 / 设置 / 内存 HUD / 诊断页
 ├─ WebView2 共享环境（单 UDF：%LOCALAPPDATA%\Skiff\UDF）
 │   ├─ 标签1 Controller（活跃）
@@ -335,7 +335,7 @@ Frozen ──隐藏≥2h 或 系统内存压力──▶ Discarded（销毁Contr
 | 账号/内容/习惯画像 | 用户 | 大会员；UGC+番剧；>2h 长视频与多P连播高频；无特殊站点依赖；代理路由不清楚（默认直连+M0 验证） |
 | Windows 10/11 x64 | 我的调用 | 用户环境即 Windows |
 | WebView2 Evergreen 底座 | 我的调用 | §4.2 选型依据 |
-| C#/.NET 8 WPF 自包含壳 | 我的调用 | §4.3；builder 可重议 |
+| C#/.NET 10 LTS WPF 自包含壳 | 我的调用 | §4.3；原定 .NET 8，2026-12-10 因 EOL 与本机 SDK 10 修订为 .NET 10；builder 可重议 |
 | 原生模式仅壳自有分栏布局 | 我的调用 | 绕开 airspace 与几何同步 |
 | ASS 弹幕路线 | 我的调用 | 成本最低；高级弹幕回退页内 |
 | 默认预算 800MB/1.2GB、斜率 150MB/10min | 我的调用 | 真机调优 |
