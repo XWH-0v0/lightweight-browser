@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Skiff.Core/Skiff.Core.csproj" />
+    <Project Path="src/Skiff/Skiff.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Skiff.Core.Tests/Skiff.Core.Tests.csproj" />
+  </Folder>
+</Solution>
