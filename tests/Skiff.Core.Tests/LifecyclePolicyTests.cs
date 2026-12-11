@@ -157,6 +157,63 @@ public class LifecyclePolicyTests
         Assert.Equal(TimeSpan.FromSeconds(60), t.AudioProtection);
     }
 
+    [Fact]
+    public void NextState_Custom_Thresholds_Drive_Time_Based_States()
+    {
+        var thresholds = new LifecycleThresholds(
+            TimeSpan.FromSeconds(10),
+            TimeSpan.FromSeconds(20),
+            TimeSpan.FromSeconds(30),
+            TimeSpan.FromSeconds(60));
+
+        Assert.Equal(
+            TabLifecycleState.Low,
+            LifecyclePolicy.NextState(
+                TabLifecycleState.Active,
+                Signals(hiddenFor: TimeSpan.FromSeconds(10)),
+                thresholds));
+
+        Assert.Equal(
+            TabLifecycleState.Frozen,
+            LifecyclePolicy.NextState(
+                TabLifecycleState.Active,
+                Signals(hiddenFor: TimeSpan.FromSeconds(20)),
+                thresholds));
+
+        Assert.Equal(
+            TabLifecycleState.Discarded,
+            LifecyclePolicy.NextState(
+                TabLifecycleState.Active,
+                Signals(hiddenFor: TimeSpan.FromSeconds(30)),
+                thresholds));
+    }
+
+    [Fact]
+    public void NextState_Custom_Audio_Protection_Is_Used()
+    {
+        var thresholds = new LifecycleThresholds(
+            TimeSpan.FromSeconds(10),
+            TimeSpan.FromSeconds(20),
+            TimeSpan.FromSeconds(30),
+            TimeSpan.FromSeconds(5));
+
+        var protectedTail = Signals(
+            hiddenFor: TimeSpan.FromSeconds(30),
+            sinceAudioStopped: TimeSpan.FromSeconds(4));
+
+        Assert.Equal(
+            TabLifecycleState.Active,
+            LifecyclePolicy.NextState(TabLifecycleState.Active, protectedTail, thresholds));
+
+        var expiredTail = Signals(
+            hiddenFor: TimeSpan.FromSeconds(10),
+            sinceAudioStopped: TimeSpan.FromSeconds(6));
+
+        Assert.Equal(
+            TabLifecycleState.Low,
+            LifecyclePolicy.NextState(TabLifecycleState.Active, expiredTail, thresholds));
+    }
+
     private static readonly TabLifecycleState[] AllStates =
     [
         TabLifecycleState.Active,

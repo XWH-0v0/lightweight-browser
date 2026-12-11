@@ -10,6 +10,16 @@ public static class LifecyclePolicy
     /// Returns the next lifecycle state for <paramref name="current"/> given
     /// <paramref name="s"/>, using <see cref="LifecycleThresholds.Default"/>.
     /// </summary>
+    public static TabLifecycleState NextState(TabLifecycleState current, TabSignals s)
+    {
+        return NextState(current, s, LifecycleThresholds.Default);
+    }
+
+    /// <summary>
+    /// Returns the next lifecycle state for <paramref name="current"/> given
+    /// <paramref name="s"/> and <paramref name="thresholds"/>. Every time and
+    /// audio-protection decision uses the supplied thresholds.
+    /// </summary>
     /// <remarks>
     /// Priority: activation wins over everything; the media/content exemptions
     /// win over all demotion (the tab stays exactly where it is); otherwise the
@@ -18,19 +28,24 @@ public static class LifecyclePolicy
     /// <see cref="TabLifecycleState.Frozen"/> tab to
     /// <see cref="TabLifecycleState.Discarded"/>.
     /// </remarks>
-    public static TabLifecycleState NextState(TabLifecycleState current, TabSignals s)
+    public static TabLifecycleState NextState(
+        TabLifecycleState current,
+        TabSignals s,
+        LifecycleThresholds thresholds)
     {
+        ArgumentNullException.ThrowIfNull(thresholds);
+
         if (s.IsActive)
         {
             return TabLifecycleState.Active;
         }
 
-        if (IsExempt(s))
+        if (IsExempt(s, thresholds))
         {
             return current;
         }
 
-        var byTime = StateForElapsed(s.HiddenFor);
+        var byTime = StateForElapsed(s.HiddenFor, thresholds);
 
         // Time may deepen demotion but must never undo a state already earned.
         var target = (TabLifecycleState)Math.Max((int)current, (int)byTime);
@@ -43,29 +58,29 @@ public static class LifecyclePolicy
         return target;
     }
 
-    private static bool IsExempt(TabSignals s)
+    private static bool IsExempt(TabSignals s, LifecycleThresholds thresholds)
     {
         return s.IsAudible
-            || s.SinceAudioStopped < LifecycleThresholds.Default.AudioProtection
+            || s.SinceAudioStopped < thresholds.AudioProtection
             || s.IsPinned
             || s.HasFormInput
             || s.IsCapturing
             || s.IsWhitelisted;
     }
 
-    private static TabLifecycleState StateForElapsed(TimeSpan hiddenFor)
+    private static TabLifecycleState StateForElapsed(TimeSpan hiddenFor, LifecycleThresholds thresholds)
     {
-        if (hiddenFor >= LifecycleThresholds.Default.DiscardAfter)
+        if (hiddenFor >= thresholds.DiscardAfter)
         {
             return TabLifecycleState.Discarded;
         }
 
-        if (hiddenFor >= LifecycleThresholds.Default.FrozenAfter)
+        if (hiddenFor >= thresholds.FrozenAfter)
         {
             return TabLifecycleState.Frozen;
         }
 
-        return hiddenFor >= LifecycleThresholds.Default.LowAfter
+        return hiddenFor >= thresholds.LowAfter
             ? TabLifecycleState.Low
             : TabLifecycleState.Active;
     }
