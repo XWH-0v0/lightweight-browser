@@ -40,12 +40,17 @@ public static class WebView2Host
     /// <summary>
     /// Creates a controller on the given window handle and navigates it to
     /// <paramref name="url"/>. Used by raw-HWND hosting paths such as hot restart.
+    /// Must be called on the UI thread that owns <paramref name="hwnd"/>: WebView2
+    /// controllers are UI-thread affine, so the await continuations stay on that
+    /// thread instead of resuming on the thread pool.
     /// </summary>
     public static async Task<CoreWebView2Controller> CreateControllerAsync(IntPtr hwnd, string url)
     {
-        var environment = await EnsureEnvironmentAsync().ConfigureAwait(false);
-        var controller = await environment.CreateCoreWebView2ControllerAsync(hwnd).ConfigureAwait(false);
-        controller.CoreWebView2.Navigate(url);
+        var environment = await EnsureEnvironmentAsync();
+        var controller = await environment.CreateCoreWebView2ControllerAsync(hwnd);
+        var core = controller.CoreWebView2
+            ?? throw new InvalidOperationException("WebView2 controller has no CoreWebView2 instance.");
+        core.Navigate(url);
         return controller;
     }
 }
