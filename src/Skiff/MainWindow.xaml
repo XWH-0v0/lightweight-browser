@@ -20,6 +20,13 @@
                          KeyDown="AddressBar_KeyDown" />
             </DockPanel>
         </Border>
+        <Border DockPanel.Dock="Bottom" Padding="8,4" Background="#F3F3F3">
+            <TextBlock x:Name="MemoryStatus"
+                       FontSize="12"
+                       Foreground="#555555"
+                       Text="内存采样：等待初始化…"
+                       TextTrimming="CharacterEllipsis" />
+        </Border>
         <wv2:WebView2 x:Name="Browser" SourceChanged="Browser_SourceChanged" />
     </DockPanel>
 </Window>
