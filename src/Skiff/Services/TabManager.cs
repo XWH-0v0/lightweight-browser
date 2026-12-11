@@ -237,6 +237,36 @@ public sealed class TabManager : IDisposable
     public MonitorScript? GetMonitor(string tabId) => Find(tabId)?.Monitor;
 
     /// <summary>
+    /// Tab id → main frame id (<c>CoreWebView2.FrameId</c>) for every tab with a
+    /// live controller. <see cref="ProcessAccounting"/> joins each renderer's
+    /// <c>AssociatedFrameInfos</c> against this map to attribute shared-environment
+    /// processes to tabs. A tab whose id is still <c>0</c> (WebView2 reports 0
+    /// before its first navigation) is included with 0 so it still receives
+    /// shared processes. Reading this property retries the capture for any tab
+    /// whose navigation events were missed, so it must be read on the UI thread.
+    /// </summary>
+    public IReadOnlyDictionary<string, uint> MainFrameIds
+    {
+        get
+        {
+            var map = new Dictionary<string, uint>(_entries.Count, StringComparer.Ordinal);
+            foreach (var entry in _entries)
+            {
+                var core = entry.Controller?.CoreWebView2;
+                if (core is null)
+                {
+                    continue;
+                }
+
+                TryCaptureMainFrameId(entry, core);
+                map[entry.Record.TabId] = entry.MainFrameId;
+            }
+
+            return map;
+        }
+    }
+
+    /// <summary>
     /// Installs the shared request-blocker filter on <paramref name="core"/>. The
     /// hot-restart prewarm controller is created outside this class, so it calls
     /// this seam after creation and before navigation; the call is idempotent.
@@ -385,6 +415,7 @@ public sealed class TabManager : IDisposable
 
             var core = controller.CoreWebView2
                 ?? throw new InvalidOperationException("WebView2 controller has no CoreWebView2 instance.");
+            TryCaptureMainFrameId(entry, core);
             monitor = new MonitorScript(core);
             await monitor.InstallAsync();
             if (entry.Closed || _disposed)
@@ -548,6 +579,8 @@ public sealed class TabManager : IDisposable
         EnsureRequestBlocker(core, tabId);
         entry.Controller = controller;
         entry.Monitor = monitor;
+        entry.MainFrameId = 0;
+        TryCaptureMainFrameId(entry, core);
         entry.TheaterCrop?.Dispose();
         entry.TheaterCrop = new TheaterCropInjector(core, _log);
         entry.Discarded = false;
@@ -616,6 +649,7 @@ public sealed class TabManager : IDisposable
 
             var core = controller.CoreWebView2
                 ?? throw new InvalidOperationException("WebView2 controller has no CoreWebView2 instance.");
+            TryCaptureMainFrameId(entry, core);
             monitor = new MonitorScript(core);
             await monitor.InstallAsync();
             if (entry.Closed || _disposed)
@@ -676,9 +710,43 @@ public sealed class TabManager : IDisposable
     private void AttachControllerEvents(TabEntry entry, CoreWebView2Controller controller)
     {
         var core = controller.CoreWebView2!;
-        core.SourceChanged += (_, _) => OnSourceChanged(entry);
+        core.SourceChanged += (_, _) =>
+        {
+            TryCaptureMainFrameId(entry, core);
+            OnSourceChanged(entry);
+        };
+        // FrameId is only valid from the first navigation on; retry on completion
+        // so a tab that started on about:blank is attributable once it loads.
+        core.NavigationCompleted += (_, _) => TryCaptureMainFrameId(entry, core);
         core.DocumentTitleChanged += (_, _) => OnTitleChanged(entry);
         controller.AcceleratorKeyPressed += (_, e) => OnAcceleratorKeyPressed(entry, e);
+    }
+
+    /// <summary>
+    /// Captures the controller's main frame id for process attribution. Best
+    /// effort: WebView2 reports 0 before the first navigation and older runtimes
+    /// may not implement the property, in which case the next navigation retries.
+    /// </summary>
+    private void TryCaptureMainFrameId(TabEntry entry, CoreWebView2 core)
+    {
+        if (entry.MainFrameId != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            var frameId = core.FrameId;
+            if (frameId != 0)
+            {
+                entry.MainFrameId = frameId;
+                Log($"tab {entry.Record.TabId} main frame id {frameId}");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"tab {entry.Record.TabId} frame id capture failed: {ex.GetType().Name}: {ex.Message}");
+        }
     }
 
     private void OnSourceChanged(TabEntry entry)
@@ -827,6 +895,7 @@ public sealed class TabManager : IDisposable
 
         var controller = entry.Controller;
         entry.Controller = null;
+        entry.MainFrameId = 0;
         CloseController(controller);
     }
 
@@ -893,6 +962,13 @@ public sealed class TabManager : IDisposable
         public CoreWebView2Controller? Controller { get; set; }
 
         public MonitorScript? Monitor { get; set; }
+
+        /// <summary>
+        /// Main frame id of the live controller (<c>CoreWebView2.FrameId</c>);
+        /// 0 until the first navigation reports one. Used for process
+        /// attribution, not persistence.
+        /// </summary>
+        public uint MainFrameId { get; set; }
 
         /// <summary>Theater-crop CSS injector for the live controller, if any.</summary>
         public TheaterCropInjector? TheaterCrop { get; set; }

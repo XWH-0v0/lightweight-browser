@@ -85,27 +85,21 @@ public record SkiffSettings(
 
     /// <summary>
     /// Persists these settings to <paramref name="path"/> as indented JSON,
-    /// creating the parent directory when needed.
+    /// creating the parent directory when needed. The write goes through
+    /// <see cref="AtomicFile"/> (temp file + replace) so a crash mid-save cannot
+    /// leave a half-written settings file behind.
     /// </summary>
     public void Save(string path)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
-
-        var fullPath = Path.GetFullPath(path);
-        var directory = Path.GetDirectoryName(fullPath);
-        if (!string.IsNullOrEmpty(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-
-        File.WriteAllText(fullPath, JsonSerializer.Serialize(this, JsonOptions));
+        AtomicFile.WriteAllText(path, JsonSerializer.Serialize(this, JsonOptions));
     }
 
     private static SkiffSettings FromDto(SettingsDto dto)
     {
         return new SkiffSettings(
-            dto.Lifecycle ?? LifecycleThresholds.Default,
-            dto.Watchdog ?? WatchdogConfig.Default,
+            NormalizeLifecycle(dto.Lifecycle),
+            NormalizeWatchdog(dto.Watchdog),
             dto.Whitelist is null
                 ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
                 : new HashSet<string>(dto.Whitelist, StringComparer.OrdinalIgnoreCase),
@@ -114,6 +108,53 @@ public record SkiffSettings(
             dto.MseAudioBufferMb,
             dto.FollowSystemProxy ?? Default.FollowSystemProxy,
             dto.DoNotDisturb ?? Default.DoNotDisturb);
+    }
+
+    /// <summary>
+    /// Normalizes a partially hand-edited lifecycle object: a member that is
+    /// missing from the JSON deserializes to <see cref="TimeSpan.Zero"/> (or a
+    /// negative value), which would demote every tab immediately. Zero/negative
+    /// thresholds therefore fall back to their defaults individually, leaving
+    /// valid siblings untouched.
+    /// </summary>
+    private static LifecycleThresholds NormalizeLifecycle(LifecycleThresholds? thresholds)
+    {
+        if (thresholds is null)
+        {
+            return LifecycleThresholds.Default;
+        }
+
+        var defaults = LifecycleThresholds.Default;
+        return new LifecycleThresholds(
+            thresholds.LowAfter > TimeSpan.Zero ? thresholds.LowAfter : defaults.LowAfter,
+            thresholds.FrozenAfter > TimeSpan.Zero ? thresholds.FrozenAfter : defaults.FrozenAfter,
+            thresholds.DiscardAfter > TimeSpan.Zero ? thresholds.DiscardAfter : defaults.DiscardAfter,
+            thresholds.AudioProtection > TimeSpan.Zero ? thresholds.AudioProtection : defaults.AudioProtection);
+    }
+
+    /// <summary>
+    /// Normalizes a partially hand-edited watchdog object: non-positive budgets
+    /// (including the zero deserialized for a missing member) and zero/negative
+    /// slope window or minimum restart interval fall back to their defaults, so a
+    /// partial file cannot turn the watchdog into a permanent restart loop or a
+    /// watchdog that never fires.
+    /// </summary>
+    private static WatchdogConfig NormalizeWatchdog(WatchdogConfig? config)
+    {
+        if (config is null)
+        {
+            return WatchdogConfig.Default;
+        }
+
+        var defaults = WatchdogConfig.Default;
+        return new WatchdogConfig(
+            config.SoftBytes > 0 ? config.SoftBytes : defaults.SoftBytes,
+            config.HardBytes > 0 ? config.HardBytes : defaults.HardBytes,
+            config.SlopeBytes > 0 ? config.SlopeBytes : defaults.SlopeBytes,
+            config.SlopeWindow > TimeSpan.Zero ? config.SlopeWindow : defaults.SlopeWindow,
+            config.MinRestartInterval > TimeSpan.Zero
+                ? config.MinRestartInterval
+                : defaults.MinRestartInterval);
     }
 
     /// <summary>

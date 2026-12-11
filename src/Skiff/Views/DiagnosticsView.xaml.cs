@@ -27,15 +27,18 @@ public partial class DiagnosticsView : Window
     private const int BlockedEventLimit = 100;
 
     // Transitions are engine-capped at 200, longtask events at 100 and restart
-    // history at 3, so 400 keeps every section visible instead of letting a
-    // global cutoff silently drop the oldest section.
-    private const int EventLogLineLimit = 400;
+    // history at 3, so 520 keeps every section (including the restart block)
+    // visible instead of letting a global cutoff silently drop the oldest section
+    // when blocked-request rows flood the log.
+    private const int EventLogLineLimit = 520;
 
     private readonly DiagnosticsLog _log;
     private readonly Func<IReadOnlyList<LifecycleTransition>> _transitions;
     private readonly Func<IReadOnlyList<string>> _restartHistory;
     private readonly ObservableCollection<DiagMemoryRow> _memoryRows = [];
     private readonly DispatcherTimer _refreshTimer;
+    private bool _timelineRefreshQueued;
+    private bool _closed;
 
     public DiagnosticsView(
         DiagnosticsLog log,
@@ -67,18 +70,32 @@ public partial class DiagnosticsView : Window
 
     private void Log_Changed()
     {
-        if (Dispatcher.CheckAccess())
+        // Blocked requests can append many rows per second; each append used to
+        // trigger a full O(n) regroup of the whole diagnostics ring on the UI
+        // thread. Coalesce every burst into one background-priority refresh.
+        if (_closed || _timelineRefreshQueued)
         {
-            RefreshMemoryTimeline();
+            return;
         }
-        else
-        {
-            Dispatcher.BeginInvoke(new Action(RefreshMemoryTimeline));
-        }
+
+        _timelineRefreshQueued = true;
+        Dispatcher.BeginInvoke(
+            DispatcherPriority.Background,
+            new Action(() =>
+            {
+                _timelineRefreshQueued = false;
+                if (_closed)
+                {
+                    return;
+                }
+
+                RefreshMemoryTimeline();
+            }));
     }
 
     private void DiagnosticsView_Closed(object? sender, EventArgs e)
     {
+        _closed = true;
         _refreshTimer.Stop();
         _log.Changed -= Log_Changed;
     }

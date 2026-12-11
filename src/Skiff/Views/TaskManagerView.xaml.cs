@@ -168,13 +168,10 @@ public partial class TaskManagerView : Window
             .Select(sample =>
             {
                 ownersByPid.TryGetValue(sample.Pid, out var owners);
-                // Shared = more than one owning tab. Task 8's frame map still
-                // attributes every renderer to the pseudo-tab "main"; those pids
-                // are counted into every tab's HUD fallback, so mark them too and
-                // the full-count convention stays visible under the M0 boundary.
-                var shared = owners is { Count: > 1 }
-                    || (owners is { Count: 1 }
-                        && string.Equals(owners[0], ProcessAccounting.MainTabId, StringComparison.Ordinal));
+                // Shared = owned by more than one tab (same-site shared renderer,
+                // iframe/worker process or WMI-fallback renderer); the full-count
+                // convention is visible through the existing * marker.
+                var shared = owners is { Count: > 1 };
                 var ownerText = owners is null || owners.Count == 0
                     ? EnvironmentOwner
                     : string.Join(" | ", owners.Select(OwnerLabel));
@@ -201,11 +198,6 @@ public partial class TaskManagerView : Window
 
     private string OwnerLabel(string tabId)
     {
-        if (string.Equals(tabId, ProcessAccounting.MainTabId, StringComparison.Ordinal))
-        {
-            return "main（M0 共享代理）";
-        }
-
         var title = _tabTitle(tabId);
         return string.IsNullOrWhiteSpace(title) ? tabId : title;
     }

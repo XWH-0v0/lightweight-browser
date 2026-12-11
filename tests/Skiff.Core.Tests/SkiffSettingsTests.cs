@@ -218,6 +218,89 @@ public class SkiffSettingsTests
         }
     }
 
+    [Fact]
+    public void Load_Partial_Lifecycle_Object_Normalizes_Missing_Members_To_Defaults()
+    {
+        // M3: a hand-edited file that only tweaks lowAfter leaves every other
+        // TimeSpan at the deserializer's zero value; zero would demote every tab
+        // immediately, so each missing member falls back to its own default.
+        var path = WriteTempFile(
+            """
+            {
+              "lifecycle": {
+                "lowAfter": "00:07:00"
+              }
+            }
+            """);
+        try
+        {
+            var loaded = SkiffSettings.Load(path);
+
+            Assert.Equal(TimeSpan.FromMinutes(7), loaded.Lifecycle.LowAfter);
+            Assert.Equal(LifecycleThresholds.Default.FrozenAfter, loaded.Lifecycle.FrozenAfter);
+            Assert.Equal(LifecycleThresholds.Default.DiscardAfter, loaded.Lifecycle.DiscardAfter);
+            Assert.Equal(LifecycleThresholds.Default.AudioProtection, loaded.Lifecycle.AudioProtection);
+        }
+        finally
+        {
+            TryDelete(path);
+        }
+    }
+
+    [Fact]
+    public void Load_Zero_Or_Negative_Thresholds_And_Zero_Budgets_Normalize_To_Defaults()
+    {
+        var path = WriteTempFile(
+            """
+            {
+              "lifecycle": {
+                "lowAfter": "00:00:00",
+                "frozenAfter": "-00:00:01",
+                "discardAfter": "00:00:00",
+                "audioProtection": "00:00:00"
+              },
+              "watchdog": {
+                "softBytes": 0,
+                "hardBytes": -1,
+                "slopeBytes": 0,
+                "slopeWindow": "00:00:00",
+                "minRestartInterval": "-00:00:01"
+              }
+            }
+            """);
+        try
+        {
+            var loaded = SkiffSettings.Load(path);
+
+            Assert.Equal(LifecycleThresholds.Default, loaded.Lifecycle);
+            Assert.Equal(WatchdogConfig.Default, loaded.Watchdog);
+        }
+        finally
+        {
+            TryDelete(path);
+        }
+    }
+
+    [Fact]
+    public void Save_Leaves_No_Temp_File_Behind()
+    {
+        // M8: Save writes through AtomicFile (temp + replace); the sibling temp
+        // must not survive a successful save.
+        var path = TempFilePath();
+        try
+        {
+            SkiffSettings.Default.Save(path);
+
+            Assert.True(File.Exists(path));
+            Assert.False(File.Exists(path + ".tmp"));
+        }
+        finally
+        {
+            TryDelete(path);
+            TryDelete(path + ".tmp");
+        }
+    }
+
     private static void AssertSameContent(SkiffSettings expected, SkiffSettings actual)
     {
         Assert.Equal(expected.Lifecycle, actual.Lifecycle);

@@ -93,10 +93,11 @@ public static class GrowthWatchdog
     /// </summary>
     /// <remarks>
     /// Decision order: None-gates (video not playing, empty history); minimum
-    /// restart interval; low-memory deferral; soft/hard budget; slope growth.
-    /// The slope is the last minus the first sample inside
-    /// <c>[now - SlopeWindow, now]</c>, and a window with fewer than two samples
-    /// never triggers it.
+    /// restart interval; budget/slope warrant; only then the low-memory check.
+    /// Low memory never creates a restart by itself: it only switches an already
+    /// warranted restart from prewarm to the orchestrator's cold path. The slope
+    /// is the last minus the first sample inside <c>[now - SlopeWindow, now]</c>,
+    /// and a window with fewer than two samples never triggers it.
     /// </remarks>
     public static RestartDecision Evaluate(
         IReadOnlyList<TabMemoryPoint> history,
@@ -125,20 +126,22 @@ public static class GrowthWatchdog
             return RestartDecision.None;
         }
 
-        if (systemAvailableBytes < lowMemoryThresholdBytes)
-        {
-            return RestartDecision.DeferLowMemory;
-        }
-
+        // A restart must first be warranted by this tab's own budget/slope.
+        // System memory pressure only changes HOW a warranted restart runs; it
+        // must never cold-restart a healthy, below-budget tab (which would kill
+        // a stable playing video every MinRestartInterval under low memory).
         var latest = history[^1];
-        if (latest.Bytes >= config.SoftBytes || latest.Bytes >= config.HardBytes)
+        var warranted = latest.Bytes >= config.SoftBytes
+            || latest.Bytes >= config.HardBytes
+            || GrowthExceedsSlopeBudget(history, now, config);
+        if (!warranted)
         {
-            return RestartDecision.PrewarmRestart;
+            return RestartDecision.None;
         }
 
-        return GrowthExceedsSlopeBudget(history, now, config)
-            ? RestartDecision.PrewarmRestart
-            : RestartDecision.None;
+        return systemAvailableBytes < lowMemoryThresholdBytes
+            ? RestartDecision.DeferLowMemory
+            : RestartDecision.PrewarmRestart;
     }
 
     private static bool GrowthExceedsSlopeBudget(

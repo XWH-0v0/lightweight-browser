@@ -22,9 +22,10 @@ public interface IProcessAccounting
     Task<IReadOnlyList<ProcessSample>> SampleAsync();
 
     /// <summary>
-    /// Tab → owning process ids as of the last <see cref="SampleAsync"/>. For
-    /// the single-tab M0 prototype this is either <c>{ "main": [renderers] }</c>
-    /// or empty before the first sample.
+    /// Tab → owning process ids as of the last <see cref="SampleAsync"/>, built
+    /// by joining each renderer's hosted frame ids against every tab's main
+    /// frame id (see <see cref="TabFrameAttribution"/>). Empty before the first
+    /// sample.
     /// </summary>
     IReadOnlyDictionary<string, IReadOnlyList<int>> FrameMap { get; }
 }
@@ -40,28 +41,51 @@ public interface IProcessAccounting
 /// </summary>
 public sealed class ProcessAccounting : IProcessAccounting
 {
-    /// <summary>Tab id of the single M0 tab; multi-tab ids arrive with TabManager.</summary>
+    /// <summary>
+    /// Legacy M0 pseudo-tab id. Attribution now uses the real tab ids reported by
+    /// <c>TabManager</c>; the constant survives only so older diagnostics/tests
+    /// that still name it keep compiling.
+    /// </summary>
     public const string MainTabId = "main";
 
     private const uint ProcessQueryLimitedInformation = 0x1000;
     private const uint ProcessVmRead = 0x0010;
 
+    private static readonly IReadOnlyDictionary<string, uint> EmptyTabMainFrameIds =
+        new Dictionary<string, uint>();
+
     private readonly CoreWebView2Environment _environment;
+    private readonly Func<IReadOnlyDictionary<string, uint>>? _tabMainFrameIds;
     private IReadOnlyDictionary<string, IReadOnlyList<int>> _frameMap =
         new Dictionary<string, IReadOnlyList<int>>();
 
-    public ProcessAccounting(CoreWebView2Environment environment)
+    /// <param name="environment">The shared environment whose process group is sampled.</param>
+    /// <param name="tabMainFrameIds">
+    /// Optional seam returning each live tab's main frame id (<c>TabManager</c>).
+    /// Queried on every sample so a rebuilt/re-adopted controller is picked up;
+    /// a tab whose id is still unknown maps as <c>0</c> and receives shared
+    /// processes only.
+    /// </param>
+    public ProcessAccounting(
+        CoreWebView2Environment environment,
+        Func<IReadOnlyDictionary<string, uint>>? tabMainFrameIds = null)
     {
         _environment = environment ?? throw new ArgumentNullException(nameof(environment));
+        _tabMainFrameIds = tabMainFrameIds;
     }
 
     public IReadOnlyDictionary<string, IReadOnlyList<int>> FrameMap => _frameMap;
 
     public async Task<IReadOnlyList<ProcessSample>> SampleAsync()
     {
+        // Snapshot the tab frame ids on the caller's (UI) thread before the
+        // WebView2 await resumes on the thread pool: TabManager is UI-thread
+        // affine, and the snapshot also keeps attribution consistent for this
+        // one sample even if a tab is created/closed meanwhile.
+        var tabMainFrameIds = GetTabMainFrameIds();
         try
         {
-            return await SampleFromWebView2Async().ConfigureAwait(false);
+            return await SampleFromWebView2Async(tabMainFrameIds).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -71,27 +95,52 @@ public sealed class ProcessAccounting : IProcessAccounting
             Debug.WriteLine(
                 $"[mem] WebView2 process-info API unavailable ({ex.GetType().Name}: {ex.Message}); "
                 + "falling back to process-tree enumeration.");
-            return SampleFromProcessTree();
+            return SampleFromProcessTree(tabMainFrameIds);
         }
     }
 
-    private async Task<IReadOnlyList<ProcessSample>> SampleFromWebView2Async()
+    private async Task<IReadOnlyList<ProcessSample>> SampleFromWebView2Async(
+        IReadOnlyDictionary<string, uint> tabMainFrameIds)
     {
         var extendedInfos = await _environment.GetProcessExtendedInfosAsync().ConfigureAwait(false);
         var at = DateTimeOffset.Now;
         var samples = new List<ProcessSample>(extendedInfos.Count);
-        var rendererPids = new List<int>();
+        var rendererProcesses = new List<FrameAttributedProcess>();
 
         foreach (var extendedInfo in extendedInfos)
         {
             var processInfo = extendedInfo.ProcessInfo;
             var kind = MapKind(processInfo.Kind);
 
-            // Only renderers with active frames belong to a tab; a renderer with
-            // no frame association (e.g. a stale process) counts toward no tab.
-            if (kind == ProcessKind.Renderer && extendedInfo.AssociatedFrameInfos.Count > 0)
+            if (kind == ProcessKind.Renderer)
             {
-                rendererPids.Add(processInfo.ProcessId);
+                // The same process-info call carries the renderer → frame
+                // association, so attribution and the memory snapshot describe
+                // one instant. A renderer with no frames is still recorded: the
+                // join treats it as shared (pure iframe/worker/stale process).
+                var frameIds = new List<uint>();
+                try
+                {
+                    foreach (var frameInfo in extendedInfo.AssociatedFrameInfos)
+                    {
+                        if (frameInfo.FrameId != 0)
+                        {
+                            frameIds.Add(frameInfo.FrameId);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    // An older Evergreen runtime may not expose frame ids; the
+                    // renderer then behaves like an unattributable process and is
+                    // counted as shared instead of breaking the whole snapshot.
+                    Debug.WriteLine(
+                        $"[mem] frame association unavailable for pid {processInfo.ProcessId} "
+                        + $"({ex.GetType().Name}: {ex.Message}); treating it as shared.");
+                    frameIds.Clear();
+                }
+
+                rendererProcesses.Add(new FrameAttributedProcess(processInfo.ProcessId, frameIds));
             }
 
             if (TryReadPrivateBytes(processInfo.ProcessId, out var privateBytes))
@@ -100,7 +149,7 @@ public sealed class ProcessAccounting : IProcessAccounting
             }
         }
 
-        _frameMap = new Dictionary<string, IReadOnlyList<int>> { [MainTabId] = rendererPids };
+        _frameMap = TabFrameAttribution.BuildMap(tabMainFrameIds, rendererProcesses);
         return samples;
     }
 
@@ -108,14 +157,17 @@ public sealed class ProcessAccounting : IProcessAccounting
     /// Fallback for runtimes without <c>GetProcessExtendedInfosAsync</c>: the
     /// browser process is the <c>msedgewebview2.exe</c> process whose parent is
     /// Skiff itself; its direct children are classified by the Chromium
-    /// <c>--type=</c> switch. Without frame association every renderer child is
-    /// attributed to the single M0 tab.
+    /// <c>--type=</c> switch. WMI exposes no frame association, so every renderer
+    /// child is mapped to every tab as a shared (full-count) process — the same
+    /// conservative convention the frame join uses for unattributable
+    /// iframe/worker renderers.
     /// </summary>
-    private IReadOnlyList<ProcessSample> SampleFromProcessTree()
+    private IReadOnlyList<ProcessSample> SampleFromProcessTree(
+        IReadOnlyDictionary<string, uint> tabMainFrameIds)
     {
         var at = DateTimeOffset.Now;
         var samples = new List<ProcessSample>();
-        var rendererPids = new List<int>();
+        var rendererProcesses = new List<FrameAttributedProcess>();
 
         var webView2Processes = QueryWebView2Processes();
         var browserPid = 0;
@@ -142,7 +194,9 @@ public sealed class ProcessAccounting : IProcessAccounting
                     kind = ClassifyByCommandLine(process.CommandLine);
                     if (kind == ProcessKind.Renderer)
                     {
-                        rendererPids.Add(process.Pid);
+                        rendererProcesses.Add(new FrameAttributedProcess(
+                            process.Pid,
+                            Array.Empty<uint>()));
                     }
                 }
                 else
@@ -157,8 +211,28 @@ public sealed class ProcessAccounting : IProcessAccounting
             }
         }
 
-        _frameMap = new Dictionary<string, IReadOnlyList<int>> { [MainTabId] = rendererPids };
+        _frameMap = TabFrameAttribution.BuildMap(tabMainFrameIds, rendererProcesses);
         return samples;
+    }
+
+    private IReadOnlyDictionary<string, uint> GetTabMainFrameIds()
+    {
+        if (_tabMainFrameIds is null)
+        {
+            return EmptyTabMainFrameIds;
+        }
+
+        try
+        {
+            return _tabMainFrameIds();
+        }
+        catch (Exception ex)
+        {
+            // Attribution is best effort: a failing provider must not break the
+            // memory snapshot the HUD/CSV depend on.
+            Debug.WriteLine($"[mem] tab frame id provider failed: {ex.GetType().Name}: {ex.Message}");
+            return EmptyTabMainFrameIds;
+        }
     }
 
     private static List<(int Pid, int ParentPid, string CommandLine)> QueryWebView2Processes()

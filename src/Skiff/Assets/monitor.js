@@ -19,7 +19,16 @@
 //   - capture (only when the value changed, same cadence):
 //       { type: "capture", active: bool }
 //     true while a MediaStream obtained through navigator.mediaDevices.getUserMedia
-//     still has a live track.
+//     or navigator.mediaDevices.getDisplayMedia (screen share) still has a live
+//     track.
+//   - audio (only when the value changed, same cadence):
+//       { type: "audio", audible: bool }
+//     true while ANY media element on the page (audio or video) is playing,
+//     unmuted and has volume > 0. The player message above only exists when the
+//     page has a main video, so a hidden music/podcast tab would otherwise look
+//     silent and be demoted; this signal makes the "正在发声" exemption
+//     media-agnostic. The paused-default-true semantics of the player message
+//     are unchanged.
 //   - longtask (v2, once per 10s window, and only when at least one long task
 //     was observed in that window):
 //       { type: "longtask", count: int, totalMs: double }
@@ -183,6 +192,44 @@
             }
         }
 
+        // ---- media audibility signal -------------------------------------
+        // The player message only covers the page's main VIDEO. A hidden
+        // music/podcast tab has no video at all, so without this signal the
+        // lifecycle engine would demote it and playback would stop (round-3
+        // finding: hidden controllers also report IsDocumentPlayingAudio=false).
+        let mediaAudible = false;
+        let audioDirty = true;
+
+        function hasAudibleMedia() {
+            try {
+                const media = document.querySelectorAll('audio, video');
+                for (let i = 0; i < media.length; i++) {
+                    const element = media[i];
+                    if (!element || !element.isConnected) {
+                        continue;
+                    }
+                    if (element.paused || element.ended || element.muted) {
+                        continue;
+                    }
+                    if (typeof element.volume === 'number' && element.volume > 0) {
+                        return true;
+                    }
+                }
+            } catch (e) {
+                // A hostile page must not break the probe.
+            }
+
+            return false;
+        }
+
+        function refreshAudibleSignal() {
+            const value = hasAudibleMedia();
+            if (value !== mediaAudible) {
+                mediaAudible = value;
+                audioDirty = true;
+            }
+        }
+
         // ---- form signal -------------------------------------------------
         // A tab with user-typed form input must not be demoted. R24: "in-progress
         // form input" means a VISIBLE, editable element with a value, not any
@@ -315,9 +362,9 @@
         }
 
         // ---- capture signal ----------------------------------------------
-        // Hook getUserMedia so an active camera/mic/screen capture exempts the
-        // tab. Live track state is re-read every tick, which also catches
-        // MediaStreamTrack.stop() (it does not fire an "ended" event).
+        // Hook getUserMedia and getDisplayMedia so an active camera/mic/screen
+        // capture exempts the tab. Live track state is re-read every tick, which
+        // also catches MediaStreamTrack.stop() (it does not fire an "ended" event).
         const captureStreams = [];
         let captureActive = false;
         let captureDirty = true;
@@ -347,12 +394,15 @@
             }
         }
 
-        try {
-            const mediaDevices = navigator.mediaDevices;
-            if (mediaDevices && typeof mediaDevices.getUserMedia === 'function') {
-                const originalGetUserMedia = mediaDevices.getUserMedia.bind(mediaDevices);
-                mediaDevices.getUserMedia = function (constraints) {
-                    const pending = originalGetUserMedia(constraints);
+        function instrumentMediaRequest(mediaDevices, methodName) {
+            try {
+                if (!mediaDevices || typeof mediaDevices[methodName] !== 'function') {
+                    return;
+                }
+
+                const original = mediaDevices[methodName].bind(mediaDevices);
+                mediaDevices[methodName] = function (constraints) {
+                    const pending = original(constraints);
                     try {
                         pending.then(function (stream) {
                             captureStreams.push(stream);
@@ -365,9 +415,17 @@
                     }
                     return pending;
                 };
+            } catch (e) {
+                // Method may be non-writable (insecure origin); best effort.
             }
+        }
+
+        try {
+            const mediaDevices = navigator.mediaDevices;
+            instrumentMediaRequest(mediaDevices, 'getUserMedia');
+            instrumentMediaRequest(mediaDevices, 'getDisplayMedia');
         } catch (e) {
-            // getUserMedia may be missing (insecure origin) or non-writable.
+            // navigator.mediaDevices may be missing (insecure origin).
         }
 
         // ---- longtask signal (v2) ----------------------------------------
@@ -422,6 +480,7 @@
         function reportSignals() {
             refreshFormSignal();
             refreshCaptureSignal();
+            refreshAudibleSignal();
 
             if (formDirty) {
                 formDirty = false;
@@ -432,12 +491,18 @@
                 captureDirty = false;
                 postMessage({ type: 'capture', active: captureActive });
             }
+
+            if (audioDirty) {
+                audioDirty = false;
+                postMessage({ type: 'audio', audible: mediaAudible });
+            }
         }
 
         // Shared helpers used by HotRestartService's post-load seek and playback
         // restore scripts, so they target exactly the video the reporter selected.
         window.__skiff = {
             mainVideo: selectMainVideo,
+            audible: hasAudibleMedia,
             seek: function (seconds) {
                 const video = selectMainVideo();
                 if (!video) {

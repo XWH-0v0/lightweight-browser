@@ -52,6 +52,12 @@ public partial class MainWindow : Window
     /// </summary>
     private static readonly TimeSpan WatchdogHistoryMargin = TimeSpan.FromSeconds(10);
 
+    /// <summary>
+    /// Upper bound for the per-tab scroll capture on a session save. A wedged or
+    /// script-blocking page must not delay the debounced save/crash flush forever.
+    /// </summary>
+    private static readonly TimeSpan SessionScrollCaptureTimeout = TimeSpan.FromSeconds(2);
+
     /// <summary>Safety cap on history points per tab (10s ticks, ~10min window).</summary>
     private const int WatchdogHistoryLimit = 200;
 
@@ -74,6 +80,7 @@ public partial class MainWindow : Window
     private const int VkRight = 0x27;
     private const int VkD = 0x44;
     private const int VkF5 = 0x74;
+    private const int VkF11 = 0x7A;
     private const int VkL = 0x4C;
     private const int VkT = 0x54;
     private const int VkW = 0x57;
@@ -81,6 +88,10 @@ public partial class MainWindow : Window
     /// <summary>Frame map handed to the task-manager view before the first sample.</summary>
     private static readonly IReadOnlyDictionary<string, IReadOnlyList<int>> EmptyFrameMap =
         new Dictionary<string, IReadOnlyList<int>>();
+
+    /// <summary>Tab → main frame id handed to process accounting before the first tab is ready.</summary>
+    private static readonly IReadOnlyDictionary<string, uint> EmptyMainFrameIds =
+        new Dictionary<string, uint>();
 
     private readonly TabMemoryAggregator _memoryAggregator = new();
     private readonly List<string> _restartHistory = new();
@@ -90,6 +101,7 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<TabItemViewModel> _tabItems = [];
     private readonly ObservableCollection<BookmarkItemViewModel> _bookmarkItems = [];
     private readonly List<Bookmark> _bookmarks = [];
+    private readonly Dictionary<string, int> _scrollYByTab = new(StringComparer.Ordinal);
 
     private CoreWebView2Environment? _environment;
     private IProcessAccounting? _processAccounting;
@@ -107,6 +119,12 @@ public partial class MainWindow : Window
     private bool _restarting;
     private string? _renderedActiveTabId;
     private bool _closing;
+    private bool _sessionSaving;
+    private bool _sessionSavePending;
+    private bool _windowFullscreen;
+    private WindowState _fullscreenRestoreState = WindowState.Normal;
+    private WindowStyle _fullscreenRestoreStyle = WindowStyle.SingleBorderWindow;
+    private ResizeMode _fullscreenRestoreResizeMode = ResizeMode.CanResize;
 
     public MainWindow()
     {
@@ -157,7 +175,9 @@ public partial class MainWindow : Window
             LoadBookmarks();
             RestoreSession();
 
-            _processAccounting = new ProcessAccounting(_environment);
+            _processAccounting = new ProcessAccounting(
+                _environment,
+                () => _tabs?.MainFrameIds ?? EmptyMainFrameIds);
             _hotRestart = new HotRestartService(_environment, _tabs, ShowRestartStatus);
 
             // Lifecycle ticks on the same 10s timer as the memory sampler
@@ -542,7 +562,7 @@ public partial class MainWindow : Window
             return true;
         }
 
-        return virtualKey == VkF5;
+        return virtualKey is VkF5 or VkF11;
     }
 
     private bool TryHandleShortcut(int virtualKey, bool control, bool alt, bool shift)
@@ -583,6 +603,9 @@ public partial class MainWindow : Window
                 case VkF5:
                     ActiveCore?.Reload();
                     return true;
+                case VkF11:
+                    ToggleWindowFullscreen();
+                    return true;
                 case VkLeft:
                     if (ActiveCore is { CanGoBack: true } backCore)
                     {
@@ -607,6 +630,56 @@ public partial class MainWindow : Window
     {
         AddressBar.Focus();
         AddressBar.SelectAll();
+    }
+
+    /// <summary>
+    /// F11 window-level fullscreen (spec §5.1.1 basics): removes the window chrome
+    /// and maximizes, then restores the exact previous style/state. Reached from
+    /// both shortcut seams (WPF focus via <see cref="Window_PreviewKeyDown"/> and
+    /// web-content focus via <see cref="Tabs_AcceleratorKeyPressed"/>), so it works
+    /// while a page has the keyboard.
+    /// </summary>
+    private void ToggleWindowFullscreen()
+    {
+        try
+        {
+            if (!_windowFullscreen)
+            {
+                _fullscreenRestoreState = WindowState;
+                _fullscreenRestoreStyle = WindowStyle;
+                _fullscreenRestoreResizeMode = ResizeMode;
+
+                // WPF refuses some style changes while maximized; normalize first.
+                if (WindowState != WindowState.Normal)
+                {
+                    WindowState = WindowState.Normal;
+                }
+
+                WindowStyle = WindowStyle.None;
+                ResizeMode = ResizeMode.NoResize;
+                WindowState = WindowState.Maximized;
+                _windowFullscreen = true;
+            }
+            else
+            {
+                WindowState = WindowState.Normal;
+                WindowStyle = _fullscreenRestoreStyle;
+                ResizeMode = _fullscreenRestoreResizeMode;
+                if (_fullscreenRestoreState == WindowState.Maximized)
+                {
+                    WindowState = WindowState.Maximized;
+                }
+
+                _windowFullscreen = false;
+            }
+
+            Debug.WriteLine($"[shell] window fullscreen={_windowFullscreen}");
+        }
+        catch (Exception ex)
+        {
+            // A refused style/state transition must not crash the shell.
+            Debug.WriteLine($"[shell] fullscreen toggle failed: {ex.GetType().Name}: {ex.Message}");
+        }
     }
 
     private static bool IsKeyDown(int virtualKey) => (GetKeyState(virtualKey) & 0x8000) != 0;
@@ -770,12 +843,70 @@ public partial class MainWindow : Window
         _sessionSaveTimer.Start();
     }
 
-    private void SessionSaveTimer_Tick(object? sender, EventArgs e)
+    private async void SessionSaveTimer_Tick(object? sender, EventArgs e)
     {
         _sessionSaveTimer?.Stop();
-        SaveSession();
+        if (_sessionSaving)
+        {
+            // A scroll capture/save is still in flight; coalesce into one more
+            // debounced pass instead of running two atomic writes concurrently.
+            _sessionSavePending = true;
+            return;
+        }
+
+        _sessionSaving = true;
+        try
+        {
+            await SaveSessionAsync();
+        }
+        catch (Exception ex)
+        {
+            // SaveSessionAsync handles its own IO failures; this is a defensive
+            // guard so an async-void timer cannot surface an escaped exception.
+            Debug.WriteLine($"[session] save tick failed: {ex}");
+        }
+        finally
+        {
+            _sessionSaving = false;
+            if (_sessionSavePending && !_closing)
+            {
+                _sessionSavePending = false;
+                ScheduleSessionSave();
+            }
+        }
     }
 
+    /// <summary>
+    /// Debounced save: captures each live tab's scroll offset (best effort, a
+    /// wedged page cannot stall the save beyond <see cref="SessionScrollCaptureTimeout"/>)
+    /// before writing, so a discarded/restored tab returns to where the user was.
+    /// A close owns the final write through the synchronous <see cref="SaveSession"/>;
+    /// an in-flight capture that resumes after closing writes nothing.
+    /// </summary>
+    private async Task SaveSessionAsync()
+    {
+        var tabs = _tabs;
+        if (tabs is null || _closing)
+        {
+            return;
+        }
+
+        var snapshot = tabs.Tabs;
+        await CaptureScrollPositionsAsync(tabs, snapshot);
+        if (_closing)
+        {
+            return;
+        }
+
+        WriteSession(snapshot);
+        PruneScrollCache(tabs);
+    }
+
+    /// <summary>
+    /// Final synchronous session write for <see cref="Window_Closing"/>: uses the
+    /// scroll offsets captured by the last debounced save (a close cannot await a
+    /// script round-trip). A tab with no captured offset keeps 0.
+    /// </summary>
     private void SaveSession()
     {
         var tabs = _tabs;
@@ -784,13 +915,18 @@ public partial class MainWindow : Window
             return;
         }
 
+        WriteSession(tabs.Tabs);
+    }
+
+    private void WriteSession(IReadOnlyList<TabRecord> tabs)
+    {
         try
         {
-            var session = tabs.Tabs
+            var session = tabs
                 .Select(tab => new SessionTab(
                     tab.Url,
                     tab.IsPinned,
-                    ScrollY: 0,
+                    _scrollYByTab.TryGetValue(tab.TabId, out var scrollY) ? scrollY : 0,
                     TheaterCropped: tab.IsTheaterCropped))
                 .ToArray();
             WriteFileAtomically(SkiffPaths.SessionPath, SessionStore.Serialize(session));
@@ -804,22 +940,62 @@ public partial class MainWindow : Window
         }
     }
 
+    private async Task CaptureScrollPositionsAsync(TabManager tabs, IReadOnlyList<TabRecord> snapshot)
+    {
+        var captures = new List<Task>(snapshot.Count);
+        foreach (var tab in snapshot)
+        {
+            var core = tabs.GetCore(tab.TabId);
+            if (core is null)
+            {
+                // A discarded tab keeps the offset captured before it was released.
+                continue;
+            }
+
+            captures.Add(CaptureScrollPositionAsync(tab.TabId, core));
+        }
+
+        if (captures.Count > 0)
+        {
+            await Task.WhenAll(captures);
+        }
+    }
+
+    private async Task CaptureScrollPositionAsync(string tabId, CoreWebView2 core)
+    {
+        try
+        {
+            _scrollYByTab[tabId] = await ScrollCapture.CaptureAsync(
+                core,
+                SessionScrollCaptureTimeout,
+                message => Debug.WriteLine($"[session] tab {tabId}: {message}"));
+        }
+        catch (Exception ex)
+        {
+            // Scroll is best effort; the session still saves.
+            Debug.WriteLine($"[session] tab {tabId} scroll capture failed: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private void PruneScrollCache(TabManager tabs)
+    {
+        var live = new HashSet<string>(tabs.Tabs.Select(tab => tab.TabId), StringComparer.Ordinal);
+        foreach (var tabId in _scrollYByTab.Keys.ToArray())
+        {
+            if (!live.Contains(tabId))
+            {
+                _scrollYByTab.Remove(tabId);
+            }
+        }
+    }
+
     /// <summary>
     /// Writes through a sibling temp file so a crash mid-write cannot leave a
     /// half-written session/bookmark file (a corrupt file is tolerated anyway).
+    /// Delegates to the Core helper shared with <see cref="SkiffSettings.Save"/>.
     /// </summary>
-    private static void WriteFileAtomically(string path, string contents)
-    {
-        var directory = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-
-        var tempPath = path + ".tmp";
-        File.WriteAllText(tempPath, contents);
-        File.Move(tempPath, path, overwrite: true);
-    }
+    private static void WriteFileAtomically(string path, string contents) =>
+        AtomicFile.WriteAllText(path, contents);
 
     // ---- hot restart (Task 11 orchestrator) -----------------------------
 
@@ -1072,11 +1248,10 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Memory attributed to <paramref name="tabId"/>. Task 8's process accounting
-    /// still maps every renderer to the single <c>main</c> tab, so when the frame
-    /// map has no entry for the real tab the renderer aggregate is the best
-    /// available proxy (the same measure the M0 HUD showed). A future real
-    /// per-tab frame map needs no change here.
+    /// Memory attributed to the real tab <paramref name="tabId"/> through the
+    /// per-tab frame map (<see cref="ProcessAccounting"/>). Unlike the M0
+    /// prototype there is no <c>main</c> fallback: an unknown/not-yet-attributable
+    /// tab reports zero instead of the whole environment aggregate.
     /// </summary>
     private long ResolveTabBytes(string tabId, IReadOnlyList<ProcessSample> samples)
     {
@@ -1085,38 +1260,18 @@ public partial class MainWindow : Window
             return 0;
         }
 
-        var bytes = _memoryAggregator.TabBytes(tabId, samples);
-        if (bytes > 0)
-        {
-            return bytes;
-        }
-
-        var frameMap = _processAccounting?.FrameMap;
-        if (frameMap is not null && frameMap.ContainsKey(tabId))
-        {
-            return 0;
-        }
-
-        return _memoryAggregator.TabBytes(ProcessAccounting.MainTabId, samples);
+        return _memoryAggregator.TabBytes(tabId, samples);
     }
 
     /// <summary>Old renderer pid for the diagnostics row, or 0 when unattributable.</summary>
     private int ResolveTabPid(string tabId)
     {
         var frameMap = _processAccounting?.FrameMap;
-        if (frameMap is null)
-        {
-            return 0;
-        }
-
-        if (frameMap.TryGetValue(tabId, out var pids) && pids.Count > 0)
-        {
-            return pids[0];
-        }
-
-        return frameMap.TryGetValue(ProcessAccounting.MainTabId, out var mainPids) && mainPids.Count > 0
-            ? mainPids[0]
-            : 0;
+        return frameMap is not null
+            && frameMap.TryGetValue(tabId, out var pids)
+            && pids.Count > 0
+                ? pids[0]
+                : 0;
     }
 
     private static string DescribeRestartReason(
@@ -1360,12 +1515,11 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Memory HUD attribution for one tab. Task 8's process accounting still maps
-    /// every renderer to the single <c>main</c> tab (documented M0 boundary), so a
-    /// tab without its own frame-map entry shows that shared aggregate and marks
-    /// it with <c>*</c>. The task manager lists the same bytes per process and
-    /// marks pids owned by more than one tab. A real per-tab frame map needs no
-    /// change here.
+    /// Memory HUD attribution for one real tab: its mapped process bytes, with
+    /// <c>*</c> when any owning pid is shared by several tabs (same-site shared
+    /// renderer, iframe/worker process or WMI-fallback renderer). The task manager
+    /// lists the same bytes per process and marks the shared pids. There is no
+    /// <c>main</c> fallback: unattributable bytes stay on the "environment" row.
     /// </summary>
     private (long Bytes, bool Shared) ResolveTabAttribution(string tabId, IReadOnlyList<ProcessSample> samples)
     {
@@ -1376,28 +1530,22 @@ public partial class MainWindow : Window
 
         var frameMap = _processAccounting?.FrameMap;
         var bytes = _memoryAggregator.TabBytes(tabId, samples);
-        if (bytes > 0 || (frameMap is not null && frameMap.ContainsKey(tabId)))
-        {
-            var shared = frameMap is not null
-                && frameMap.TryGetValue(tabId, out var pids)
-                && pids.Any(_memoryAggregator.IsSharedPid);
-            return (bytes, shared);
-        }
-
-        return (_memoryAggregator.TabBytes(ProcessAccounting.MainTabId, samples), true);
+        var shared = frameMap is not null
+            && frameMap.TryGetValue(tabId, out var pids)
+            && pids.Any(_memoryAggregator.IsSharedPid);
+        return (bytes, shared);
     }
 
     private static Brush CreateStateBrush(TabLifecycleState state) =>
         (Brush)new BrushConverter().ConvertFromInvariantString(TabBadge.StateColor(state))!;
 
-    // ---- memory HUD (unchanged from M0: active-tab attribution) --------
+    // ---- memory HUD (per-tab frame attribution) -------------------------
 
     /// <summary>
-    /// Samples process memory every 10 seconds and shows the aggregate the
-    /// accounting maps to the "main" tab plus the per-kind breakdown. Multi-tab
-    /// limitation (Task 8): ProcessAccounting still maps every renderer to
-    /// "main", so this HUD shows the whole environment's renderers, not just the
-    /// active tab; per-tab frame maps arrive with the lifecycle engine task.
+    /// Samples process memory every 10 seconds and shows the active tab's
+    /// attributed bytes plus the per-kind environment breakdown. Per-tab
+    /// attribution comes from the 标签 → frame → 进程 map built by
+    /// <see cref="ProcessAccounting"/>.
     /// </summary>
     private void StartMemorySampling()
     {
@@ -1407,7 +1555,19 @@ public partial class MainWindow : Window
         _ = SampleAndTickAsync();
     }
 
-    private async void MemoryTimer_Tick(object? sender, EventArgs e) => await SampleAndTickAsync();
+    private async void MemoryTimer_Tick(object? sender, EventArgs e)
+    {
+        try
+        {
+            await SampleAndTickAsync();
+        }
+        catch (Exception ex)
+        {
+            // An async-void dispatcher handler must never let an exception escape
+            // to the dispatcher (it would take the shell down between ticks).
+            Debug.WriteLine($"[mem] tick failed: {ex}");
+        }
+    }
 
     /// <summary>
     /// One 10s pass shared by the M1 loops: sample the process memory HUD, append
@@ -1458,7 +1618,10 @@ public partial class MainWindow : Window
         {
             var samples = await _processAccounting.SampleAsync();
             _memoryAggregator.SetFrameMap(_processAccounting.FrameMap);
-            var tabBytes = _memoryAggregator.TabBytes(ProcessAccounting.MainTabId, samples);
+            var activeTabId = _tabs?.ActiveTabId;
+            var tabBytes = activeTabId is null
+                ? 0
+                : _memoryAggregator.TabBytes(activeTabId, samples);
 
             var rendererCount = 0;
             long rendererBytes = 0, gpuBytes = 0, utilityBytes = 0, browserBytes = 0;
@@ -1483,7 +1646,7 @@ public partial class MainWindow : Window
             }
 
             var summary =
-                $"内存 main：{FormatMegabytes(tabBytes)}（renderer {rendererCount} 个 / {FormatMegabytes(rendererBytes)}，"
+                $"内存 活跃标签：{FormatMegabytes(tabBytes)}（renderer {rendererCount} 个 / {FormatMegabytes(rendererBytes)}，"
                 + $"GPU {FormatMegabytes(gpuBytes)}，utility {FormatMegabytes(utilityBytes)}，browser {FormatMegabytes(browserBytes)}）";
             MemoryStatus.Text = summary;
             Debug.WriteLine($"[mem {DateTime.Now:HH:mm:ss}] {summary}");
@@ -1510,11 +1673,10 @@ public partial class MainWindow : Window
     /// <see cref="DiagnosticsLog.Capacity"/>.
     /// </summary>
     /// <remarks>
-    /// M0 attribution limitation (inherited from <see cref="ProcessAccounting"/>,
-    /// Task 8): the frame map currently maps every renderer to the single
-    /// <c>main</c> tab, so multi-tab rows cannot be split per real tab yet. This
-    /// method already consumes the map correctly, so a future per-tab frame map
-    /// needs no change here.
+    /// Attribution uses the real 标签 → frame → 进程 map: one row per sampled
+    /// process under its first owning tab (with <c>shared=</c> naming every
+    /// owner when the pid is shared), and the <c>environment</c> row for browser,
+    /// GPU and utility processes that belong to no tab.
     /// </remarks>
     private void AppendDiagnosticsRows(DateTimeOffset at, IReadOnlyList<ProcessSample> samples)
     {

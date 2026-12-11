@@ -40,8 +40,11 @@ public enum HotRestartPath
 /// target AND |currentTime − target| ≤ 2s. Bilibili's <c>?t=</c> is preferred;
 /// if the position is still wrong after a short grace the service falls back to
 /// an explicit <c>__skiff.seek()</c> and records <see cref="HotRestartPath.ScriptSeek"/>.</item>
-/// <item><b>Swap</b>: restore rate/volume/muted/paused/fullscreen on the new
-/// instance, hide the old controller, adopt the new one in <see cref="TabManager"/>,
+/// <item><b>Swap</b>: restore rate/volume/muted/paused on the new instance plus a
+/// best-effort replacement of the site player's fullscreen mode (a scripted click
+/// on the player's own control; the native Fullscreen API state cannot be
+/// restored without user activation — Task 14 verifies on the real machine),
+/// hide the old controller, adopt the new one in <see cref="TabManager"/>,
 /// move keyboard focus only when the old view had it, then release the old
 /// controller/monitor. The release is best effort: if it fails the old
 /// controller is kept alive so <see cref="RollbackAsync"/> can still restore it.</item>
@@ -771,6 +774,15 @@ public sealed class HotRestartService : IRestartServices, IDisposable
             """;
     }
 
+    /// <summary>
+    /// Builds the swap/cold restore script: clears the prewarm mute, restores
+    /// rate/volume/muted/paused on the new instance, then makes a best-effort
+    /// attempt to restore the SITE PLAYER's fullscreen state. The captured
+    /// <see cref="PlayerState.Fullscreen"/> flag is unchanged; restore itself is
+    /// best effort because the Fullscreen API refuses a request without user
+    /// activation — see the comments in the script and the Task 14 residual
+    /// limitation note in the report.
+    /// </summary>
     private static string BuildRestoreScript(PlayerState state)
     {
         var rate = state.PlaybackRate.ToString("R", CultureInfo.InvariantCulture);
@@ -799,12 +811,72 @@ public sealed class HotRestartService : IRestartServices, IDisposable
                         if (playing && typeof playing.catch === 'function') { playing.catch(() => {}); }
                     }
                     if ({{fullscreen}} && !document.fullscreenElement) {
+                        // Restore the SITE PLAYER's own fullscreen mode, not
+                        // whole-document fullscreen (a different mode that is
+                        // refused without user activation and was swallowed).
+                        // The bpx player's "web fullscreen" control is a page
+                        // mode that a scripted click can restore; the native
+                        // fullscreen control is tried next if present.
+                        let restored = false;
                         try {
-                            const request = document.documentElement.requestFullscreen();
-                            if (request && typeof request.catch === 'function') { request.catch(() => {}); }
+                            const candidates = [
+                                document.querySelector('.bpx-player-ctrl-web'),
+                                document.querySelector(
+                                    '.bpx-player-ctrl-full, .bpx-player-ctrl-fullscreen, '
+                                    + '.bilibili-player-video-btn-fullscreen')
+                            ];
+                            for (let i = 0; i < candidates.length; i++) {
+                                const control = candidates[i];
+                                if (!control || !control.isConnected) { continue; }
+                                try {
+                                    control.click();
+                                    restored = true;
+                                    break;
+                                } catch (e) {
+                                    // Try the next control.
+                                }
+                            }
                         } catch (e) {
-                            // Programmatic fullscreen may be refused; the video
-                            // itself is still restored and playing.
+                            // Controls may be absent on a non-Bilibili player.
+                        }
+
+                        if (!restored) {
+                            // Generic fallback: requestFullscreen needs a user
+                            // activation, so arm a one-shot gesture handler and
+                            // let the user's next click restore the player
+                            // container instead of silently doing nothing.
+                            // Residual limitation (Task 14): a native Fullscreen
+                            // API state cannot be restored programmatically.
+                            try {
+                                const container = video.closest(
+                                    '.bpx-player-container, .bpx-player-video-area, .bili-player-video')
+                                    || video;
+                                const request = function () {
+                                    try {
+                                        const pending = container.requestFullscreen
+                                            ? container.requestFullscreen()
+                                            : null;
+                                        if (pending && typeof pending.catch === 'function') {
+                                            pending.catch(function () { });
+                                        }
+                                    } catch (e) { }
+                                };
+                                const onGesture = function () {
+                                    document.removeEventListener('pointerdown', onGesture, true);
+                                    request();
+                                };
+                                document.addEventListener('pointerdown', onGesture, {
+                                    capture: true,
+                                    once: true
+                                });
+                                window.setTimeout(function () {
+                                    try {
+                                        document.removeEventListener('pointerdown', onGesture, true);
+                                    } catch (e) { }
+                                }, 15000);
+                            } catch (e) {
+                                // Fullscreen is cosmetic; playback restore stands.
+                            }
                         }
                     }
                     return 'ok';

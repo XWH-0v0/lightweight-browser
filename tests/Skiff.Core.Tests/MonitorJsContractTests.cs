@@ -66,6 +66,26 @@ public class MonitorJsContractTests
         Assert.Contains("totalMs: totalMs", script, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void Audio_And_DisplayMedia_Contracts_Are_Present()
+    {
+        var script = ReadMonitorJs();
+
+        // I2: media-agnostic audibility for an audio-only hidden tab.
+        Assert.Contains("type: 'audio'", script, StringComparison.Ordinal);
+        Assert.Contains("audible: mediaAudible", script, StringComparison.Ordinal);
+        Assert.Contains("querySelectorAll('audio, video')", script, StringComparison.Ordinal);
+        Assert.Contains("element.paused || element.ended || element.muted", script, StringComparison.Ordinal);
+        Assert.Contains("element.volume > 0", script, StringComparison.Ordinal);
+
+        // getDisplayMedia (screen share) must enjoy the same capture exemption.
+        Assert.Contains("'getDisplayMedia'", script, StringComparison.Ordinal);
+        Assert.Contains("instrumentMediaRequest", script, StringComparison.Ordinal);
+
+        // The player contract (including the paused default semantics) is intact.
+        Assert.Contains("paused: !!video.paused", script, StringComparison.Ordinal);
+    }
+
     private static string ReadMonitorJs()
     {
         var path = FindMonitorJs();

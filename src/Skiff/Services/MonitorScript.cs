@@ -12,9 +12,9 @@ namespace Skiff.Services;
 /// turns the resulting WebMessages into the latest <see cref="PlayerState"/>
 /// plus the readiness numbers the hot-restart prototype waits on, and into the
 /// lifecycle-exemption signals <see cref="HasFormInput"/> /
-/// <see cref="IsCapturing"/>. v2 also caches the aggregated longtask window that
-/// <see cref="TryTakeLongTask"/> hands to the diagnostics feed. Unknown message
-/// types are tolerated and ignored.
+/// <see cref="IsCapturing"/> / <see cref="IsMediaAudible"/>. v2 also caches the
+/// aggregated longtask window that <see cref="TryTakeLongTask"/> hands to the
+/// diagnostics feed. Unknown message types are tolerated and ignored.
 /// </summary>
 public sealed class MonitorScript : IDisposable
 {
@@ -61,11 +61,22 @@ public sealed class MonitorScript : IDisposable
     public bool HasFormInput { get; private set; }
 
     /// <summary>
-    /// <c>true</c> while a getUserMedia stream of the current document still has
-    /// a live track (monitor.js <c>{ "type": "capture" }</c>). Cleared on
-    /// navigation; a document that never reports capture states reads as false.
+    /// <c>true</c> while a getUserMedia or getDisplayMedia stream of the current
+    /// document still has a live track (monitor.js <c>{ "type": "capture" }</c>).
+    /// Cleared on navigation; a document that never reports capture states reads
+    /// as false.
     /// </summary>
     public bool IsCapturing { get; private set; }
+
+    /// <summary>
+    /// <c>true</c> while ANY media element of the current document (audio or
+    /// video) is playing, unmuted and has volume &gt; 0 (monitor.js
+    /// <c>{ "type": "audio" }</c>). This is the media-agnostic half of the
+    /// audibility exemption: a hidden music/podcast page has no main video and
+    /// therefore never produces a player message. Cleared on navigation; a
+    /// document that never reports the signal reads as false.
+    /// </summary>
+    public bool IsMediaAudible { get; private set; }
 
     /// <summary>
     /// Consumes the aggregated longtask window the current document reported
@@ -128,6 +139,7 @@ public sealed class MonitorScript : IDisposable
         LatestBufferedEnd = 0;
         HasFormInput = false;
         IsCapturing = false;
+        IsMediaAudible = false;
         _hasLongTask = false;
         _longTaskCount = 0;
         _longTaskTotalMs = 0;
@@ -162,6 +174,9 @@ public sealed class MonitorScript : IDisposable
                     break;
                 case "capture":
                     IsCapturing = ReadBoolean(root, "active");
+                    break;
+                case "audio":
+                    IsMediaAudible = ReadBoolean(root, "audible");
                     break;
                 case "longtask":
                     // A hostile page must not produce negative counters; a

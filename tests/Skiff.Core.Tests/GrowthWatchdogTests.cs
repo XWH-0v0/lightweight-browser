@@ -18,6 +18,17 @@ public class GrowthWatchdogTests
     }
 
     [Fact]
+    public void Evaluate_Stable_600MiB_Under_Low_System_Memory_Returns_None()
+    {
+        // I1: low system memory must not create a restart by itself. A healthy,
+        // below-budget tab (stable 600 MiB) must keep playing; the deferral only
+        // downgrades an already warranted restart to the cold path.
+        Assert.Equal(
+            RestartDecision.None,
+            Evaluate(Stable(600 * MiB), systemAvailableBytes: 1 * GiB));
+    }
+
+    [Fact]
     public void Evaluate_900MiB_At_Or_Above_Soft_Budget_Returns_PrewarmRestart()
     {
         Assert.Equal(RestartDecision.PrewarmRestart, Evaluate(Stable(900 * MiB)));

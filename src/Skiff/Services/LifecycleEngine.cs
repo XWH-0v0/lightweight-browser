@@ -240,8 +240,12 @@ public sealed class LifecycleEngine : IDisposable
 
         // CoreWebView2.IsDocumentPlayingAudio is false for a hidden controller
         // even while the page plays (real-machine round 3), so combine it with
-        // the probe's per-second player snapshot.
-        var isAudible = Audibility.IsAudible(core?.IsDocumentPlayingAudio ?? false, player);
+        // the probe's per-second player snapshot and its media-agnostic
+        // audibility signal (audio-only pages have no player message).
+        var isAudible = Audibility.IsAudible(
+            core?.IsDocumentPlayingAudio ?? false,
+            player,
+            monitor?.IsMediaAudible ?? false);
         var hasFormInput = monitor?.HasFormInput ?? false;
         var isCapturing = monitor?.IsCapturing ?? false;
         var url = core?.Source;
@@ -278,7 +282,7 @@ public sealed class LifecycleEngine : IDisposable
                 activeAction = "resume:active";
             }
 
-            TraceTick(tab, signals, current, next, activeAction, controller, core, player, "active-tab");
+            TraceTick(tab, signals, current, next, activeAction, controller, core, player, monitor?.IsMediaAudible ?? false, "active-tab");
             return;
         }
 
@@ -290,7 +294,7 @@ public sealed class LifecycleEngine : IDisposable
             // real transitions in the diagnostics ring. A failed earlier action
             // did not advance the stored state, so its retry still differs and
             // falls through here.
-            TraceTick(tab, signals, current, next, "skip:same-state", controller, core, player, string.Empty);
+            TraceTick(tab, signals, current, next, "skip:same-state", controller, core, player, monitor?.IsMediaAudible ?? false, string.Empty);
             return;
         }
 
@@ -311,7 +315,7 @@ public sealed class LifecycleEngine : IDisposable
                 break;
         }
 
-        TraceTick(tab, signals, current, next, action, controller, core, player, string.Empty);
+        TraceTick(tab, signals, current, next, action, controller, core, player, monitor?.IsMediaAudible ?? false, string.Empty);
     }
 
     /// <summary>Writes one tick row to the env-gated trace (no-op when disabled).</summary>
@@ -324,6 +328,7 @@ public sealed class LifecycleEngine : IDisposable
         CoreWebView2Controller? controller,
         CoreWebView2? core,
         PlayerState? player,
+        bool mediaAudible,
         string detail)
     {
         // Keep the base 18-column format; append the player-only audibility
@@ -335,6 +340,7 @@ public sealed class LifecycleEngine : IDisposable
                 + " playerPaused=" + (player.Paused ? "True" : "False")
                 + " playerMuted=" + (player.Muted ? "True" : "False")
                 + " playerVolume=" + player.Volume.ToString(CultureInfo.InvariantCulture);
+        playerDetail += " mediaAudible=" + (mediaAudible ? "True" : "False");
         var mergedDetail = string.IsNullOrEmpty(detail) ? playerDetail : detail + " " + playerDetail;
 
         _trace?.WriteTick(
@@ -492,45 +498,8 @@ public sealed class LifecycleEngine : IDisposable
         return $"discard:scrollY={scrollY}";
     }
 
-    private async Task<int> CaptureScrollYAsync(CoreWebView2 core)
-    {
-        try
-        {
-            var scriptTask = core.ExecuteScriptAsync("window.scrollY");
-            var completed = await Task.WhenAny(scriptTask, Task.Delay(ScrollCaptureTimeout));
-            if (!ReferenceEquals(completed, scriptTask))
-            {
-                _log("[lifecycle] scroll capture timed out; discarding without scroll");
-                // Never let a late fault become unobserved.
-                _ = scriptTask.ContinueWith(
-                    task => _ = task.Exception,
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
-                return 0;
-            }
-
-            var json = await scriptTask;
-            if (string.IsNullOrWhiteSpace(json))
-            {
-                return 0;
-            }
-
-            var text = json.Trim('"');
-            if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
-                && double.IsFinite(value))
-            {
-                return (int)Math.Clamp(Math.Round(value), 0d, int.MaxValue);
-            }
-        }
-        catch (Exception ex)
-        {
-            // A page that blocks script still gets discarded; scroll is optional.
-            _log($"[lifecycle] scroll capture failed: {ex.GetType().Name}: {ex.Message}");
-        }
-
-        return 0;
-    }
+    private Task<int> CaptureScrollYAsync(CoreWebView2 core) =>
+        ScrollCapture.CaptureAsync(core, ScrollCaptureTimeout, _log);
 
     private async Task<string> RebuildDiscardedAsync(string tabId)
     {
