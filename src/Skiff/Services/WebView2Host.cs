@@ -1,0 +1,51 @@
+using Microsoft.Web.WebView2.Core;
+using Skiff.Core;
+
+namespace Skiff.Services;
+
+/// <summary>
+/// Owns the single process-wide <see cref="CoreWebView2Environment"/>.
+/// Every WebView2 controller in Skiff must be created from this environment.
+/// </summary>
+public static class WebView2Host
+{
+    private static readonly SemaphoreSlim EnvironmentGate = new(1, 1);
+    private static CoreWebView2Environment? _environment;
+
+    /// <summary>
+    /// Returns the shared environment, creating it on first use. Later calls
+    /// ignore <paramref name="options"/> because the environment is a singleton.
+    /// </summary>
+    public static async Task<CoreWebView2Environment> EnsureEnvironmentAsync(
+        CoreWebView2EnvironmentOptions? options = null)
+    {
+        if (_environment is not null)
+        {
+            return _environment;
+        }
+
+        await EnvironmentGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return _environment ??= await CoreWebView2Environment
+                .CreateAsync(userDataFolder: SkiffPaths.UdfPath, options: options)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            EnvironmentGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Creates a controller on the given window handle and navigates it to
+    /// <paramref name="url"/>. Used by raw-HWND hosting paths such as hot restart.
+    /// </summary>
+    public static async Task<CoreWebView2Controller> CreateControllerAsync(IntPtr hwnd, string url)
+    {
+        var environment = await EnsureEnvironmentAsync().ConfigureAwait(false);
+        var controller = await environment.CreateCoreWebView2ControllerAsync(hwnd).ConfigureAwait(false);
+        controller.CoreWebView2.Navigate(url);
+        return controller;
+    }
+}
