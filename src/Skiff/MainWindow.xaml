@@ -15,18 +15,34 @@
                         Padding="12,4"
                         Margin="8,0,0,0"
                         Click="NavigateButton_Click" />
+                <Button x:Name="HotRestartButton"
+                        DockPanel.Dock="Right"
+                        Content="热重启"
+                        Padding="12,4"
+                        Margin="8,0,0,0"
+                        IsEnabled="False"
+                        Click="HotRestartButton_Click" />
                 <TextBox x:Name="AddressBar"
                          VerticalContentAlignment="Center"
                          KeyDown="AddressBar_KeyDown" />
             </DockPanel>
         </Border>
         <Border DockPanel.Dock="Bottom" Padding="8,4" Background="#F3F3F3">
-            <TextBlock x:Name="MemoryStatus"
-                       FontSize="12"
-                       Foreground="#555555"
-                       Text="内存采样：等待初始化…"
-                       TextTrimming="CharacterEllipsis" />
+            <StackPanel>
+                <TextBlock x:Name="MemoryStatus"
+                           FontSize="12"
+                           Foreground="#555555"
+                           Text="内存采样：等待初始化…"
+                           TextTrimming="CharacterEllipsis" />
+                <TextBlock x:Name="RestartStatus"
+                           FontSize="12"
+                           Foreground="#555555"
+                           Text="热重启：等待页面就绪…"
+                           TextTrimming="CharacterEllipsis" />
+            </StackPanel>
         </Border>
-        <wv2:WebView2 x:Name="Browser" SourceChanged="Browser_SourceChanged" />
+        <Grid x:Name="BrowserContainer">
+            <wv2:WebView2 x:Name="Browser" />
+        </Grid>
     </DockPanel>
 </Window>

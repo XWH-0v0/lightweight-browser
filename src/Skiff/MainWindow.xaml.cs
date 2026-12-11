@@ -5,13 +5,16 @@ using System.Windows;
 using System.Windows.Input;
 using System.Windows.Threading;
 using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.Wpf;
 using Skiff.Core.Memory;
 using Skiff.Services;
 
 namespace Skiff;
 
 /// <summary>
-/// Single-tab browser shell: address bar plus one WebView2 control.
+/// Single-tab browser shell: address bar, one active WebView2 view, the bottom
+/// status bar (memory sampling + hot-restart progress) and the M0-3 prototype
+/// hot-restart button.
 /// </summary>
 public partial class MainWindow : Window
 {
@@ -19,9 +22,17 @@ public partial class MainWindow : Window
     private static readonly TimeSpan MemorySampleInterval = TimeSpan.FromSeconds(10);
 
     private readonly TabMemoryAggregator _memoryAggregator = new();
+    private CoreWebView2Environment? _environment;
     private IProcessAccounting? _processAccounting;
     private DispatcherTimer? _memoryTimer;
     private bool _samplingMemory;
+
+    // The active view can be replaced by a hot restart; Browser is only the
+    // initial (XAML) instance. Everything else must use _activeBrowser.
+    private WebView2? _activeBrowser;
+    private MonitorScript? _monitor;
+    private HotRestartService? _hotRestart;
+    private bool _restarting;
 
     public MainWindow()
     {
@@ -33,10 +44,18 @@ public partial class MainWindow : Window
     {
         try
         {
-            var environment = await WebView2Host.EnsureEnvironmentAsync();
-            await Browser.EnsureCoreWebView2Async(environment);
+            _environment = await WebView2Host.EnsureEnvironmentAsync();
+            await Browser.EnsureCoreWebView2Async(_environment);
+            _activeBrowser = Browser;
+            Browser.CoreWebView2.SourceChanged += ActiveBrowser_SourceChanged;
+
+            _monitor = new MonitorScript(Browser.CoreWebView2);
+            await _monitor.InstallAsync();
+
             Navigate(StartupUrl);
-            _processAccounting = new ProcessAccounting(environment);
+            _processAccounting = new ProcessAccounting(_environment);
+            _hotRestart = new HotRestartService(_environment, ShowRestartStatus);
+            HotRestartButton.IsEnabled = true;
             StartMemorySampling();
         }
         catch (Exception ex)
@@ -60,10 +79,67 @@ public partial class MainWindow : Window
         }
     }
 
-    private void Browser_SourceChanged(object? sender, CoreWebView2SourceChangedEventArgs e)
+    private void ActiveBrowser_SourceChanged(object? sender, CoreWebView2SourceChangedEventArgs e)
     {
-        AddressBar.Text = Browser.Source?.ToString() ?? string.Empty;
+        AddressBar.Text = (sender as CoreWebView2)?.Source ?? string.Empty;
     }
+
+    /// <summary>
+    /// M0-3 prototype: capture the current main-video state with the monitor, then
+    /// prewarm a hidden replacement view, swap it in and dispose the old one. The
+    /// service reports each step through <see cref="ShowRestartStatus"/> so the
+    /// real-machine validation can record the ?t= conclusion and interruption time.
+    /// </summary>
+    private async void HotRestartButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_restarting || _hotRestart is null || _activeBrowser is null || _monitor is null)
+        {
+            return;
+        }
+
+        _restarting = true;
+        HotRestartButton.IsEnabled = false;
+        try
+        {
+            var result = await _hotRestart.RestartAsync(_activeBrowser, _monitor, BrowserContainer);
+            if (!result.Succeeded || result.View is null || result.Monitor is null)
+            {
+                // The old view was left active; the service already logged why.
+                RestartStatus.Text = $"热重启中止：{result.Detail}";
+                return;
+            }
+
+            _monitor = result.Monitor;
+            _activeBrowser = result.View;
+            _activeBrowser.CoreWebView2.SourceChanged += ActiveBrowser_SourceChanged;
+            AddressBar.Text = _activeBrowser.CoreWebView2.Source ?? string.Empty;
+            RestartStatus.Text =
+                $"热重启完成（{PathLabel(result.Path)}，{result.Elapsed.TotalSeconds:F1}s）：{result.Detail}";
+        }
+        catch (Exception ex)
+        {
+            RestartStatus.Text = $"热重启失败：{ex.Message}";
+            Debug.WriteLine($"[restart] failed: {ex}");
+        }
+        finally
+        {
+            _restarting = false;
+            HotRestartButton.IsEnabled = _hotRestart is not null;
+        }
+    }
+
+    private void ShowRestartStatus(string line)
+    {
+        RestartStatus.Text = line;
+        Debug.WriteLine(line);
+    }
+
+    private static string PathLabel(HotRestartPath path) => path switch
+    {
+        HotRestartPath.UrlTimestamp => "?t= 生效",
+        HotRestartPath.ScriptSeek => "?t= 未生效，加载后脚本 seek",
+        _ => "无恢复路径",
+    };
 
     /// <summary>
     /// M0-1b prototype: samples process memory every 10 seconds and shows the
@@ -138,12 +214,12 @@ public partial class MainWindow : Window
 
     private void Navigate(string input)
     {
-        if (Browser.CoreWebView2 is null || !TryNormalizeUrl(input, out var uri))
+        if (_activeBrowser?.CoreWebView2 is null || !TryNormalizeUrl(input, out var uri))
         {
             return;
         }
 
-        Browser.CoreWebView2.Navigate(uri.AbsoluteUri);
+        _activeBrowser.CoreWebView2.Navigate(uri.AbsoluteUri);
     }
 
     private static bool TryNormalizeUrl(string input, [NotNullWhen(true)] out Uri? uri)

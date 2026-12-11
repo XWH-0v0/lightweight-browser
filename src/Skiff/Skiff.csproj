@@ -9,6 +9,12 @@
     <PackageReference Include="System.Management" Version="10.0.16" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Page-side probe injected into every document by MonitorScript. Embedded so
+         it is always present next to the app regardless of working directory. -->
+    <EmbeddedResource Include="Assets\monitor.js" LogicalName="Skiff.Assets.monitor.js" />
+  </ItemGroup>
+
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
