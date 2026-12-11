@@ -12,8 +12,10 @@
 //     looks like.
 //   - form (only when the value changed, throttled to the same 1s cadence):
 //       { type: "form", hasInput: bool }
-//     true while any editable element (text-like input, textarea, explicitly
-//     contenteditable element) holds a non-empty value; false once cleared.
+//     true while a VISIBLE editable element (text-like input, textarea,
+//     explicitly contenteditable element) holds a non-empty value; false once
+//     cleared. Hidden token inputs and invisible editables are excluded (R24:
+//     "user has in-progress form input", not site default values).
 //   - capture (only when the value changed, same cadence):
 //       { type: "capture", active: bool }
 //     true while a MediaStream obtained through navigator.mediaDevices.getUserMedia
@@ -182,16 +184,19 @@
         }
 
         // ---- form signal -------------------------------------------------
-        // A tab with a half-filled form must not be demoted, so the shell needs
-        // to know whether any editable element still holds a value. The scan is
-        // event-driven for responsiveness and repeated once per second so
-        // programmatic/autofill changes that fire no input event are still seen.
+        // A tab with user-typed form input must not be demoted. R24: "in-progress
+        // form input" means a VISIBLE, editable element with a value, not any
+        // hidden token field (CSRF defaults) or invisible off-screen honeypot.
+        // The scan is event-driven for responsiveness and repeated once per
+        // second so programmatic/autofill changes that fire no input event are
+        // still seen.
         const EDITABLE_SELECTOR =
             'input, textarea, [contenteditable=""], [contenteditable="true"], '
             + '[contenteditable="plaintext-only"]';
 
         // Types whose value is not user-authored text; a page full of checkboxes
-        // must not count as "form input in progress".
+        // must not count as "form input in progress". type=hidden is the main
+        // source of site default values (tokens) and is excluded here.
         const NON_TEXT_INPUT_TYPES = [
             'button', 'checkbox', 'color', 'file', 'hidden', 'image',
             'radio', 'range', 'reset', 'submit'
@@ -228,12 +233,53 @@
             return (element.textContent || '').trim().length > 0;
         }
 
+        // A layout box with non-zero area plus computed display/visibility
+        // excludes type=hidden (no box), display:none ancestors, visibility:hidden
+        // ancestors and invisible honeypots. If visibility cannot be proven, the
+        // element is not counted (no false exemption).
+        function isVisible(element) {
+            try {
+                if (typeof element.getClientRects !== 'function') {
+                    return false;
+                }
+
+                const rects = element.getClientRects();
+                if (!rects || rects.length === 0) {
+                    return false;
+                }
+
+                let hasArea = false;
+                for (let i = 0; i < rects.length; i++) {
+                    if (rects[i].width > 0 && rects[i].height > 0) {
+                        hasArea = true;
+                        break;
+                    }
+                }
+                if (!hasArea) {
+                    return false;
+                }
+
+                const style = window.getComputedStyle(element);
+                if (!style) {
+                    return false;
+                }
+
+                return style.display !== 'none'
+                    && style.visibility !== 'hidden'
+                    && style.visibility !== 'collapse';
+            } catch (e) {
+                return false;
+            }
+        }
+
         function scanFormInput() {
             try {
                 const elements = document.querySelectorAll(EDITABLE_SELECTOR);
                 for (let i = 0; i < elements.length; i++) {
                     const element = elements[i];
-                    if (isEditable(element) && hasNonEmptyValue(element)) {
+                    if (isEditable(element)
+                        && hasNonEmptyValue(element)
+                        && isVisible(element)) {
                         return true;
                     }
                 }

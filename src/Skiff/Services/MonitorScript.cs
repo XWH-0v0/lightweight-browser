@@ -53,8 +53,9 @@ public sealed class MonitorScript : IDisposable
     public double LatestBufferedEnd { get; private set; }
 
     /// <summary>
-    /// <c>true</c> when the current document reported a non-empty value in any
-    /// editable element (monitor.js <c>{ "type": "form" }</c>). Cleared on
+    /// <c>true</c> when the current document reported a non-empty value in a
+    /// <b>visible</b> editable element (monitor.js <c>{ "type": "form" }</c>, R24:
+    /// hidden token inputs and invisible editables do not count). Cleared on
     /// navigation; a document that never reports form states reads as false.
     /// </summary>
     public bool HasFormInput { get; private set; }
