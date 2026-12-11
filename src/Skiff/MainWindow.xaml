@@ -42,11 +42,44 @@
                                         </Style>
                                     </Border.Style>
                                     <StackPanel Orientation="Horizontal">
+                                        <Ellipse Width="8"
+                                                 Height="8"
+                                                 Margin="0,0,5,0"
+                                                 VerticalAlignment="Center"
+                                                 Fill="{Binding StateBrush}"
+                                                 ToolTip="{Binding StateLabel}" />
                                         <TextBlock Text="{Binding Title}"
                                                    ToolTip="{Binding Title}"
                                                    MaxWidth="180"
                                                    TextTrimming="CharacterEllipsis"
                                                    VerticalAlignment="Center" />
+                                        <TextBlock Text="{Binding MemoryText}"
+                                                   Margin="6,0,0,0"
+                                                   FontSize="11"
+                                                   Foreground="#666666"
+                                                   VerticalAlignment="Center"
+                                                   ToolTip="本标签私有内存；* 表示共享进程按各标签全量计入" />
+                                        <Button Content="📌"
+                                                Tag="{Binding TabId}"
+                                                Click="PinButton_Click"
+                                                Focusable="False"
+                                                Margin="6,0,0,0"
+                                                Padding="3,0"
+                                                ToolTip="固定/取消固定标签（固定后豁免生命周期降级）">
+                                            <Button.Style>
+                                                <Style TargetType="Button">
+                                                    <Setter Property="Background" Value="Transparent" />
+                                                    <Setter Property="BorderThickness" Value="0" />
+                                                    <Setter Property="Opacity" Value="0.35" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsPinned}" Value="True">
+                                                            <Setter Property="Opacity" Value="1" />
+                                                            <Setter Property="Background" Value="#FFE082" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Button.Style>
+                                        </Button>
                                         <Button Content="✕"
                                                 Tag="{Binding TabId}"
                                                 Click="TabCloseButton_Click"

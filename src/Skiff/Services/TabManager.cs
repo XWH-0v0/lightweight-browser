@@ -47,16 +47,24 @@ public sealed class TabManager : IDisposable
 
     private readonly BrowserSurface _surface;
     private readonly Action<string> _log;
+    private readonly RequestBlocker? _requestBlocker;
     private readonly List<TabEntry> _entries = [];
     private string? _activeTabId;
     private bool _disposed;
 
     /// <param name="surface">The HWND-backed browser area; its window must be created (window loaded) before the first tab is created.</param>
     /// <param name="log">Optional diagnostic sink (Debug output by default).</param>
-    public TabManager(BrowserSurface surface, Action<string>? log = null)
+    /// <param name="requestBlocker">
+    /// Optional request-interception owner. When supplied, every controller the
+    /// manager creates (initial tab and rebuild) gets the blocklist filter before
+    /// its first navigation, and <see cref="AdoptController"/> proves the
+    /// hot-restart prewarm was covered too.
+    /// </param>
+    public TabManager(BrowserSurface surface, Action<string>? log = null, RequestBlocker? requestBlocker = null)
     {
         _surface = surface ?? throw new ArgumentNullException(nameof(surface));
         _log = log ?? (message => Debug.WriteLine(message));
+        _requestBlocker = requestBlocker;
         _surface.LayoutChanged += Surface_LayoutChanged;
     }
 
@@ -210,6 +218,43 @@ public sealed class TabManager : IDisposable
     public MonitorScript? GetMonitor(string tabId) => Find(tabId)?.Monitor;
 
     /// <summary>
+    /// Installs the shared request-blocker filter on <paramref name="core"/>. The
+    /// hot-restart prewarm controller is created outside this class, so it calls
+    /// this seam after creation and before navigation; the call is idempotent.
+    /// </summary>
+    public void EnsureRequestBlocker(CoreWebView2 core, string tabId)
+    {
+        _requestBlocker?.EnsureInstalled(core, tabId);
+    }
+
+    /// <summary>
+    /// Sets the tab's pinned flag. Pinned tabs are exempt from lifecycle demotion
+    /// (the lifecycle policy checks the flag on every tick) and the change fires
+    /// <see cref="TabsChanged"/> so the shell persists it with the session.
+    /// Returns <c>false</c> for an unknown tab id.
+    /// </summary>
+    public bool SetPinned(string tabId, bool isPinned)
+    {
+        ThrowIfDisposed();
+
+        var entry = Find(tabId);
+        if (entry is null)
+        {
+            return false;
+        }
+
+        if (entry.Record.IsPinned == isPinned)
+        {
+            return true;
+        }
+
+        entry.Record = entry.Record with { IsPinned = isPinned };
+        Log($"tab {tabId} pinned={isPinned}");
+        TabsChanged?.Invoke();
+        return true;
+    }
+
+    /// <summary>
     /// Releases the tab's controller/monitor while keeping its tab entry (URL,
     /// title, pinned flag) for a later <see cref="RebuildTabAsync"/>. This is the
     /// lifecycle engine's <see cref="Core.Lifecycle.TabLifecycleState.Discarded"/>
@@ -275,7 +320,10 @@ public sealed class TabManager : IDisposable
         MonitorScript? monitor = null;
         try
         {
-            controller = await WebView2Host.CreateControllerAsync(_surface.BrowserHostHwnd, BlankUrl);
+            controller = await WebView2Host.CreateControllerAsync(
+                _surface.BrowserHostHwnd,
+                BlankUrl,
+                core => EnsureRequestBlocker(core, entry.Record.TabId));
             if (entry.Closed || _disposed)
             {
                 CloseController(controller);
@@ -434,11 +482,17 @@ public sealed class TabManager : IDisposable
         ThrowIfDisposed();
 
         var entry = RequireEntry(tabId);
+        var core = controller.CoreWebView2
+            ?? throw new InvalidOperationException("WebView2 controller has no CoreWebView2 instance.");
+        // Defensive seam for the hot-restart prewarm: the service installs before
+        // its navigation, and this call proves adoption never leaves a live
+        // controller without the filter (idempotent).
+        EnsureRequestBlocker(core, tabId);
         entry.Controller = controller;
         entry.Monitor = monitor;
         entry.Discarded = false;
         AttachControllerEvents(entry, controller);
-        entry.Title = TitleFrom(controller.CoreWebView2!, entry.Record.Url);
+        entry.Title = TitleFrom(core, entry.Record.Url);
         ApplyGeometry(controller);
         if (IsActive(entry))
         {
@@ -483,7 +537,10 @@ public sealed class TabManager : IDisposable
         MonitorScript? monitor = null;
         try
         {
-            controller = await WebView2Host.CreateControllerAsync(_surface.BrowserHostHwnd, entry.Record.Url);
+            controller = await WebView2Host.CreateControllerAsync(
+                _surface.BrowserHostHwnd,
+                entry.Record.Url,
+                core => EnsureRequestBlocker(core, entry.Record.TabId));
             if (entry.Closed || _disposed)
             {
                 CloseController(controller);

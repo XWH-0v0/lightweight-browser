@@ -21,8 +21,10 @@ namespace Skiff.Views;
 public partial class DiagnosticsView : Window
 {
     private const string LongTaskKind = "LongTask";
+    private const string BlockedKind = RequestBlocker.BlockedKind;
     private const int TimelineLimit = 100;
     private const int LongTaskEventLimit = 100;
+    private const int BlockedEventLimit = 100;
 
     // Transitions are engine-capped at 200, longtask events at 100 and restart
     // history at 3, so 400 keeps every section visible instead of letting a
@@ -99,7 +101,8 @@ public partial class DiagnosticsView : Window
 
         var rows = _log.Snapshot()
             .Where(row => !string.Equals(row.Kind, LongTaskKind, StringComparison.Ordinal)
-                && !string.Equals(row.Kind, RestartDiagnostics.Kind, StringComparison.Ordinal))
+                && !string.Equals(row.Kind, RestartDiagnostics.Kind, StringComparison.Ordinal)
+                && !string.Equals(row.Kind, BlockedKind, StringComparison.Ordinal))
             .GroupBy(row => (row.At, row.TabId))
             .OrderByDescending(group => group.Key.At)
             .Take(TimelineLimit);
@@ -155,6 +158,21 @@ public partial class DiagnosticsView : Window
         else
         {
             lines.AddRange(longTasks.Select(row => $"[{Stamp(row.At)}] tab {row.TabId}: {row.Event}"));
+        }
+
+        lines.Add(string.Empty);
+        lines.Add("== 请求拦截 (blocked) ==");
+        var blocked = _log.Snapshot()
+            .Where(row => string.Equals(row.Kind, BlockedKind, StringComparison.Ordinal))
+            .TakeLast(BlockedEventLimit)
+            .ToArray();
+        if (blocked.Length == 0)
+        {
+            lines.Add("(无)");
+        }
+        else
+        {
+            lines.AddRange(blocked.Select(row => $"[{Stamp(row.At)}] tab {row.TabId}: {row.Event}"));
         }
 
         var text = string.Join(Environment.NewLine, lines.TakeLast(EventLogLineLimit));

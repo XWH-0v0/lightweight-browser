@@ -113,6 +113,23 @@ public sealed class TabSignalTracker
     }
 
     /// <summary>
+    /// Non-throwing state read for the HUD/task-manager badges: a tab that has
+    /// not been observed yet (or was already pruned) reports
+    /// <see cref="TabLifecycleState.Active"/>.
+    /// </summary>
+    public bool TryGetState(string tabId, out TabLifecycleState state)
+    {
+        if (!string.IsNullOrWhiteSpace(tabId) && _tracks.TryGetValue(tabId, out var track))
+        {
+            state = track.State;
+            return true;
+        }
+
+        state = TabLifecycleState.Active;
+        return false;
+    }
+
+    /// <summary>
     /// Stores the state reached after <see cref="Observation.NextState"/> was
     /// applied successfully.
     /// </summary>

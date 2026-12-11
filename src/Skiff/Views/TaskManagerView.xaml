@@ -1,0 +1,75 @@
+<Window x:Class="Skiff.Views.TaskManagerView"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="任务管理器 - 轻舟 Skiff"
+        Height="620" Width="960"
+        WindowStartupLocation="CenterOwner"
+        Background="#FFFFFF">
+    <DockPanel Margin="10">
+        <TextBlock x:Name="SummaryText"
+                   DockPanel.Dock="Top"
+                   FontSize="12"
+                   Foreground="#555555"
+                   Text="等待进程采样…"
+                   TextTrimming="CharacterEllipsis" />
+
+        <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,10,0,0">
+            <TextBlock Text="标签：" VerticalAlignment="Center" />
+            <ComboBox x:Name="TabSelector"
+                      Width="280"
+                      Margin="6,0,0,0"
+                      DisplayMemberPath="Display"
+                      SelectionChanged="TabSelector_SelectionChanged" />
+            <Button x:Name="RestartButton"
+                    Content="热重启所选标签"
+                    Padding="12,4"
+                    Margin="8,0,0,0"
+                    Click="RestartButton_Click"
+                    ToolTip="用预热实例替换所选标签（中断 ≤2s，进度/倍速/音量保持）" />
+            <Button x:Name="EndProcessButton"
+                    Content="结束所选进程"
+                    Padding="12,4"
+                    Margin="8,0,0,0"
+                    IsEnabled="False"
+                    Click="EndProcessButton_Click"
+                    ToolTip="仅辅助/其他进程可结束；renderer/browser/GPU 会显示崩溃恢复说明" />
+            <TextBlock x:Name="StatusText"
+                       Margin="12,0,0,0"
+                       MaxWidth="360"
+                       VerticalAlignment="Center"
+                       FontSize="12"
+                       Foreground="#555555"
+                       TextTrimming="CharacterEllipsis"
+                       ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+        </StackPanel>
+
+        <DataGrid x:Name="ProcessGrid"
+                  Margin="0,6,0,0"
+                  AutoGenerateColumns="False"
+                  IsReadOnly="True"
+                  CanUserAddRows="False"
+                  CanUserDeleteRows="False"
+                  CanUserReorderColumns="False"
+                  SelectionMode="Single"
+                  SelectionUnit="FullRow"
+                  HeadersVisibility="Column"
+                  GridLinesVisibility="Horizontal"
+                  FontSize="12"
+                  SelectionChanged="ProcessGrid_SelectionChanged">
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="PID" Width="80" Binding="{Binding Pid}" />
+                <DataGridTextColumn Header="类型" Width="110" Binding="{Binding KindLabel}" />
+                <DataGridTextColumn Header="私有内存" Width="110" Binding="{Binding Memory}" />
+                <DataGridTextColumn Header="所属标签" Width="*" Binding="{Binding Owners}">
+                    <DataGridTextColumn.ElementStyle>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+                            <Setter Property="ToolTip" Value="{Binding Owners}" />
+                        </Style>
+                    </DataGridTextColumn.ElementStyle>
+                </DataGridTextColumn>
+                <DataGridTextColumn Header="共享" Width="60" Binding="{Binding SharedMarker}" />
+            </DataGrid.Columns>
+        </DataGrid>
+    </DockPanel>
+</Window>

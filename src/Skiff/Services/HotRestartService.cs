@@ -232,7 +232,7 @@ public sealed class HotRestartService : IRestartServices, IDisposable
 
         try
         {
-            if (expectedState is null)
+            if (expectedState is null || tabId is null)
             {
                 throw new InvalidOperationException("Prewarm requires a preceding CaptureAsync.");
             }
@@ -275,6 +275,10 @@ public sealed class HotRestartService : IRestartServices, IDisposable
 
             var core = session.Controller.CoreWebView2
                 ?? throw new InvalidOperationException("预热 WebView 未初始化 CoreWebView2。");
+            // Task 12: the prewarm controller is created outside TabManager, so
+            // install the request blocker here before the target navigation (the
+            // adoption seam re-checks it defensively).
+            _tabs.EnsureRequestBlocker(core, tabId);
             monitor = new MonitorScript(core);
             session.Monitor = monitor;
             await monitor.InstallAsync();

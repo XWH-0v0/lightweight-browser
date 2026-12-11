@@ -7,11 +7,13 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Web.WebView2.Core;
 using Skiff.Core;
 using Skiff.Core.Bookmarks;
 using Skiff.Core.Diagnostics;
+using Skiff.Core.Lifecycle;
 using Skiff.Core.Memory;
 using Skiff.Core.Restart;
 using Skiff.Core.Session;
@@ -65,6 +67,8 @@ public partial class MainWindow : Window
 
     private const int VkControl = 0x11;
     private const int VkMenu = 0x12;
+    private const int VkShift = 0x10;
+    private const int VkEscape = 0x1B;
     private const int VkLeft = 0x25;
     private const int VkRight = 0x27;
     private const int VkD = 0x44;
@@ -72,6 +76,10 @@ public partial class MainWindow : Window
     private const int VkL = 0x4C;
     private const int VkT = 0x54;
     private const int VkW = 0x57;
+
+    /// <summary>Frame map handed to the task-manager view before the first sample.</summary>
+    private static readonly IReadOnlyDictionary<string, IReadOnlyList<int>> EmptyFrameMap =
+        new Dictionary<string, IReadOnlyList<int>>();
 
     private readonly TabMemoryAggregator _memoryAggregator = new();
     private readonly List<string> _restartHistory = new();
@@ -84,6 +92,7 @@ public partial class MainWindow : Window
 
     private CoreWebView2Environment? _environment;
     private IProcessAccounting? _processAccounting;
+    private RequestBlocker? _requestBlocker;
     private IReadOnlyList<ProcessSample> _lastSamples = Array.Empty<ProcessSample>();
     private DispatcherTimer? _memoryTimer;
     private DispatcherTimer? _sessionSaveTimer;
@@ -92,6 +101,7 @@ public partial class MainWindow : Window
     private LifecycleEngine? _lifecycle;
     private HotRestartService? _hotRestart;
     private DiagnosticsView? _diagnosticsWindow;
+    private TaskManagerView? _taskManagerWindow;
     private bool _restarting;
     private string? _renderedActiveTabId;
     private bool _closing;
@@ -130,7 +140,8 @@ public partial class MainWindow : Window
                 throw new InvalidOperationException("浏览区域窗口尚未创建（HwndHost 未初始化）。");
             }
 
-            _tabs = new TabManager(BrowserHost, OnTabManagerLog);
+            _requestBlocker = new RequestBlocker(onBlocked: OnBlockedRequest);
+            _tabs = new TabManager(BrowserHost, OnTabManagerLog, _requestBlocker);
             _tabs.TabsChanged += Tabs_TabsChanged;
             _tabs.AcceleratorKeyPressed += Tabs_AcceleratorKeyPressed;
 
@@ -147,6 +158,13 @@ public partial class MainWindow : Window
             // (StartMemorySampling). It is created after session restore so the
             // first tick already sees every restored tab.
             _lifecycle = new LifecycleEngine(_tabs, OnLifecycleLog);
+
+            // Badge refresh on each applied demotion, not only on the 10s tick.
+            _lifecycle.StateChanged += RefreshTabBadges;
+
+            // Same settings snapshot drives the live blocklist toggle (≤1 tick).
+            _lifecycle.SettingsChanged += settings => _requestBlocker?.UpdateSettings(settings);
+            _requestBlocker?.UpdateSettings(_lifecycle.Settings);
 
             // R6: the tab being hot-restarted must not be demoted (frozen/discarded)
             // before its prewarm has been swapped in.
@@ -262,7 +280,16 @@ public partial class MainWindow : Window
                 title = tab.Url;
             }
 
-            _tabItems.Add(new TabItemViewModel(tab.TabId, title, tab.IsPinned, tab.TabId == activeId));
+            var state = _lifecycle?.GetState(tab.TabId) ?? TabLifecycleState.Active;
+            var (bytes, shared) = ResolveTabAttribution(tab.TabId, _lastSamples);
+            _tabItems.Add(new TabItemViewModel(
+                tab.TabId,
+                title,
+                tab.IsPinned,
+                tab.TabId == activeId,
+                TabBadge.Format(bytes, shared),
+                CreateStateBrush(state),
+                TabBadge.StateLabel(state)));
         }
 
         _renderedActiveTabId = activeId;
@@ -327,6 +354,26 @@ public partial class MainWindow : Window
             // Browsers close the window with their last tab; the session is saved
             // empty (next launch falls back to the startup page).
             Close();
+        }
+    }
+
+    /// <summary>
+    /// R18: toggles the tab's pinned flag. The manager fires TabsChanged, which
+    /// rebuilds this strip (pin marker/visual state) and schedules the session
+    /// save; the lifecycle policy then keeps the pinned tab out of demotion.
+    /// </summary>
+    private void PinButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_tabs is null || sender is not FrameworkElement { Tag: string tabId })
+        {
+            return;
+        }
+
+        var tab = _tabs.Tabs.FirstOrDefault(candidate =>
+            string.Equals(candidate.TabId, tabId, StringComparison.Ordinal));
+        if (tab is not null)
+        {
+            _tabs.SetPinned(tabId, !tab.IsPinned);
         }
     }
 
@@ -401,7 +448,11 @@ public partial class MainWindow : Window
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
-        if (TryHandleShortcut(KeyInterop.VirtualKeyFromKey(key), IsKeyDown(VkControl), IsKeyDown(VkMenu)))
+        if (TryHandleShortcut(
+                KeyInterop.VirtualKeyFromKey(key),
+                IsKeyDown(VkControl),
+                IsKeyDown(VkMenu),
+                IsKeyDown(VkShift)))
         {
             e.Handled = true;
         }
@@ -424,17 +475,25 @@ public partial class MainWindow : Window
         var virtualKey = (int)e.VirtualKey;
         var control = IsKeyDown(VkControl);
         var alt = IsKeyDown(VkMenu);
-        if (!IsShortcutKey(virtualKey, control, alt))
+        var shift = IsKeyDown(VkShift);
+        if (!IsShortcutKey(virtualKey, control, alt, shift))
         {
             return;
         }
 
         e.Handled = true;
-        Dispatcher.BeginInvoke(new Action(() => TryHandleShortcut(virtualKey, control, alt)));
+        Dispatcher.BeginInvoke(new Action(() => TryHandleShortcut(virtualKey, control, alt, shift)));
     }
 
-    private static bool IsShortcutKey(int virtualKey, bool control, bool alt)
+    private static bool IsShortcutKey(int virtualKey, bool control, bool alt, bool shift)
     {
+        // Shift+Esc opens the task manager (the browser convention). Escape with
+        // no Shift belongs to the page, so it is never swallowed.
+        if (shift && !control && !alt && virtualKey == VkEscape)
+        {
+            return true;
+        }
+
         if (control && !alt
             && virtualKey is VkT or VkW or VkL or VkD)
         {
@@ -450,9 +509,15 @@ public partial class MainWindow : Window
         return virtualKey == VkF5;
     }
 
-    private bool TryHandleShortcut(int virtualKey, bool control, bool alt)
+    private bool TryHandleShortcut(int virtualKey, bool control, bool alt, bool shift)
     {
-        if (IsShortcutKey(virtualKey, control, alt))
+        if (shift && !control && !alt && virtualKey == VkEscape)
+        {
+            OpenTaskManager();
+            return true;
+        }
+
+        if (IsShortcutKey(virtualKey, control, alt, shift))
         {
             switch (virtualKey)
             {
@@ -834,7 +899,7 @@ public partial class MainWindow : Window
     /// appended to <see cref="DiagnosticsLog"/> as one <c>Kind=Restart</c> row so
     /// the existing CSV export carries trigger reason, duration and outcome.
     /// </summary>
-    private async Task RunRestartAsync(
+    private async Task<RestartOutcome?> RunRestartAsync(
         string tabId,
         RestartDecision decision,
         string reason,
@@ -844,7 +909,7 @@ public partial class MainWindow : Window
         var service = _hotRestart;
         if (service is null || decision == RestartDecision.None || _restarting || _closing)
         {
-            return;
+            return null;
         }
 
         _restarting = true;
@@ -873,13 +938,14 @@ public partial class MainWindow : Window
 
         if (_closing)
         {
-            return;
+            return outcome;
         }
 
         var summary = $"{RestartOutcomeLabel(outcome)}（{reason}，{elapsed.TotalSeconds:F1}s）";
         RestartStatus.Text = summary;
         AppendRestartHistory(summary);
         ShowShellStatus($"热重启：{summary}");
+        return outcome;
     }
 
     /// <summary>
@@ -1114,6 +1180,140 @@ public partial class MainWindow : Window
         view.Show();
     }
 
+    // ---- task manager + HUD badges (Task 12) ----------------------------
+
+    /// <summary>
+    /// Opens (or re-activates) the process/task manager. Shift+Esc reaches this
+    /// from both WPF focus and web-content focus through the accelerator seam.
+    /// </summary>
+    private void OpenTaskManager()
+    {
+        if (_tabs is null)
+        {
+            return;
+        }
+
+        if (_taskManagerWindow is { IsLoaded: true })
+        {
+            _taskManagerWindow.Activate();
+            return;
+        }
+
+        var view = new TaskManagerView(
+            () => _lastSamples,
+            () => _processAccounting?.FrameMap ?? EmptyFrameMap,
+            () => _tabs?.Tabs ?? Array.Empty<TabRecord>(),
+            tabId => _tabs?.GetTitle(tabId) ?? tabId,
+            tabId => _lifecycle?.GetState(tabId) ?? TabLifecycleState.Active,
+            RestartTabFromTaskManagerAsync)
+        {
+            Owner = this,
+        };
+        view.Closed += (_, _) => _taskManagerWindow = null;
+        _taskManagerWindow = view;
+        view.Show();
+    }
+
+    /// <summary>
+    /// Manual restart requested from the task manager: the same orchestrated
+    /// <see cref="RestartDecision.PrewarmRestart"/> path as the toolbar button,
+    /// with the readiness guards kept in one place. The returned line is shown in
+    /// the task manager.
+    /// </summary>
+    private async Task<string> RestartTabFromTaskManagerAsync(string tabId)
+    {
+        var tabs = _tabs;
+        if (tabs is null || _closing)
+        {
+            return "窗口正在关闭。";
+        }
+
+        if (_restarting)
+        {
+            return "已有热重启进行中。";
+        }
+
+        if (tabs.GetController(tabId) is null || tabs.GetMonitor(tabId) is null)
+        {
+            return "标签尚未就绪，无法热重启。";
+        }
+
+        var outcome = await RunRestartAsync(
+            tabId,
+            RestartDecision.PrewarmRestart,
+            RestartReasonManual,
+            ResolveTabBytes(tabId, _lastSamples),
+            ResolveTabPid(tabId));
+        return outcome is null ? "热重启未执行。" : $"热重启：{RestartOutcomeLabel(outcome.Value)}";
+    }
+
+    /// <summary>Diagnostics sink for one blocked-request row (diagnostics view + CSV).</summary>
+    private void OnBlockedRequest(DiagRow row)
+    {
+        try
+        {
+            _diagnostics.Append(row);
+        }
+        catch (Exception ex)
+        {
+            // Diagnostics must never take down a page request.
+            Debug.WriteLine($"[blocker] diagnostics append failed: {ex}");
+        }
+    }
+
+    /// <summary>
+    /// Rewrites the in-place badge fields of the existing tab rows: memory text
+    /// (shared marker) and lifecycle dot colour/label. Runs on every 10s tick and
+    /// on each applied lifecycle transition.
+    /// </summary>
+    private void RefreshTabBadges()
+    {
+        if (_closing)
+        {
+            return;
+        }
+
+        foreach (var item in _tabItems)
+        {
+            var state = _lifecycle?.GetState(item.TabId) ?? TabLifecycleState.Active;
+            var (bytes, shared) = ResolveTabAttribution(item.TabId, _lastSamples);
+            item.MemoryText = TabBadge.Format(bytes, shared);
+            item.StateBrush = CreateStateBrush(state);
+            item.StateLabel = TabBadge.StateLabel(state);
+        }
+    }
+
+    /// <summary>
+    /// Memory HUD attribution for one tab. Task 8's process accounting still maps
+    /// every renderer to the single <c>main</c> tab (documented M0 boundary), so a
+    /// tab without its own frame-map entry shows that shared aggregate and marks
+    /// it with <c>*</c>. The task manager lists the same bytes per process and
+    /// marks pids owned by more than one tab. A real per-tab frame map needs no
+    /// change here.
+    /// </summary>
+    private (long Bytes, bool Shared) ResolveTabAttribution(string tabId, IReadOnlyList<ProcessSample> samples)
+    {
+        if (samples.Count == 0)
+        {
+            return (0, false);
+        }
+
+        var frameMap = _processAccounting?.FrameMap;
+        var bytes = _memoryAggregator.TabBytes(tabId, samples);
+        if (bytes > 0 || (frameMap is not null && frameMap.ContainsKey(tabId)))
+        {
+            var shared = frameMap is not null
+                && frameMap.TryGetValue(tabId, out var pids)
+                && pids.Any(_memoryAggregator.IsSharedPid);
+            return (bytes, shared);
+        }
+
+        return (_memoryAggregator.TabBytes(ProcessAccounting.MainTabId, samples), true);
+    }
+
+    private static Brush CreateStateBrush(TabLifecycleState state) =>
+        (Brush)new BrushConverter().ConvertFromInvariantString(TabBadge.StateColor(state))!;
+
     // ---- memory HUD (unchanged from M0: active-tab attribution) --------
 
     /// <summary>
@@ -1154,6 +1354,8 @@ public partial class MainWindow : Window
         var now = DateTimeOffset.UtcNow;
         AppendDiagnosticsRows(DateTimeOffset.Now, samples);
         _lifecycle?.Tick();
+
+        RefreshTabBadges();
 
         if (EvaluateWatchdog(samples, now) is { } trigger)
         {
@@ -1322,14 +1524,73 @@ public partial class MainWindow : Window
 }
 
 /// <summary>Tab-strip row. Rebuilt from <see cref="TabManager.Tabs"/> on every change.</summary>
-public sealed class TabItemViewModel(string tabId, string title, bool isPinned, bool isActive)
+public sealed class TabItemViewModel : INotifyPropertyChanged
 {
-    public string TabId { get; } = tabId;
+    private string _memoryText;
+    private Brush _stateBrush;
+    private string _stateLabel;
 
-    /// <summary>Title with a pin marker so pinned/restored tabs are recognisable.</summary>
-    public string Title { get; } = isPinned ? "📌 " + title : title;
+    public TabItemViewModel(
+        string tabId,
+        string title,
+        bool isPinned,
+        bool isActive,
+        string memoryText,
+        Brush stateBrush,
+        string stateLabel)
+    {
+        TabId = tabId;
+        // The title carries the pin marker so pinned tabs stay recognisable even
+        // at a glance (R18 visual indicator).
+        Title = isPinned ? "📌 " + title : title;
+        IsPinned = isPinned;
+        IsActive = isActive;
+        _memoryText = memoryText;
+        _stateBrush = stateBrush;
+        _stateLabel = stateLabel;
+    }
 
-    public bool IsActive { get; } = isActive;
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public string TabId { get; }
+
+    public string Title { get; }
+
+    public bool IsPinned { get; }
+
+    public bool IsActive { get; }
+
+    /// <summary>Per-tab MB text updated in place every 10s (with the shared marker).</summary>
+    public string MemoryText
+    {
+        get => _memoryText;
+        set => Set(ref _memoryText, value);
+    }
+
+    /// <summary>Lifecycle state dot colour.</summary>
+    public Brush StateBrush
+    {
+        get => _stateBrush;
+        set => Set(ref _stateBrush, value);
+    }
+
+    /// <summary>Lifecycle state label shown as the dot's tooltip.</summary>
+    public string StateLabel
+    {
+        get => _stateLabel;
+        set => Set(ref _stateLabel, value);
+    }
+
+    private void Set<T>(ref T field, T value, [System.Runtime.CompilerServices.CallerMemberName] string? propertyName = null)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value))
+        {
+            return;
+        }
+
+        field = value;
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+    }
 }
 
 /// <summary>Bookmark-bar row; <see cref="Url"/> is passed to navigation on click.</summary>

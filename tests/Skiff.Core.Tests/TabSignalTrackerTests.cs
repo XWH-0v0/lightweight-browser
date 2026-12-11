@@ -182,6 +182,28 @@ public class TabSignalTrackerTests
         Assert.True(fresh.Signals.SinceAudioStopped >= TimeSpan.FromSeconds(60));
     }
 
+    [Fact]
+    public void TryGetState_Reports_Stored_State()
+    {
+        var tracker = new TabSignalTracker();
+        Observe(tracker, Start);
+        Observe(tracker, Start + TimeSpan.FromSeconds(10));
+        tracker.SetState("t1", TabLifecycleState.Low);
+
+        Assert.True(tracker.TryGetState("t1", out var state));
+        Assert.Equal(TabLifecycleState.Low, state);
+    }
+
+    [Fact]
+    public void TryGetState_False_And_Active_For_Unknown_Or_Blank()
+    {
+        var tracker = new TabSignalTracker();
+
+        Assert.False(tracker.TryGetState("missing", out var unknown));
+        Assert.Equal(TabLifecycleState.Active, unknown);
+        Assert.False(tracker.TryGetState(" ", out _));
+    }
+
     private static TabSignalTracker.Observation Observe(
         TabSignalTracker tracker,
         DateTimeOffset now,

@@ -116,6 +116,30 @@ public sealed class LifecycleEngine : IDisposable
     public IReadOnlyList<LifecycleTransition> RecentTransitions => _transitions.ToArray();
 
     /// <summary>
+    /// Raised after an applied transition (on the UI thread that drives the
+    /// tick). The shell uses it to refresh the per-tab HUD badge as soon as a
+    /// tab is demoted instead of waiting for the next 10s tick.
+    /// </summary>
+    public event Action? StateChanged;
+
+    /// <summary>
+    /// Raised when <c>settings.json</c> changed and a fresh snapshot was loaded
+    /// (also on the UI thread). The request blocker consumes the same snapshot so
+    /// the blocklist toggle needs no application restart.
+    /// </summary>
+    public event Action<SkiffSettings>? SettingsChanged;
+
+    /// <summary>
+    /// Current applied lifecycle state for a tab, for the HUD badge and the task
+    /// manager. A tab not observed yet (or already pruned) reports Active.
+    /// </summary>
+    public TabLifecycleState GetState(string tabId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(tabId);
+        return _tracker.TryGetState(tabId, out var state) ? state : TabLifecycleState.Active;
+    }
+
+    /// <summary>
     /// Runs one lifecycle pass. Fire-and-forget-safe: reentrancy is guarded and
     /// exceptions are logged instead of escaping to the timer. Normally driven by
     /// the same 10s <see cref="System.Windows.Threading.DispatcherTimer"/> as the
@@ -709,6 +733,7 @@ public sealed class LifecycleEngine : IDisposable
         }
 
         _settings = LoadSettings(out _settingsWriteTimeUtc);
+        SettingsChanged?.Invoke(_settings);
         _log(
             $"[lifecycle] settings reloaded: low={_settings.Lifecycle.LowAfter}, "
             + $"frozen={_settings.Lifecycle.FrozenAfter}, discard={_settings.Lifecycle.DiscardAfter}, "
@@ -748,6 +773,7 @@ public sealed class LifecycleEngine : IDisposable
         }
 
         _log($"[lifecycle {transition.At:HH:mm:ss}] tab {tabId}: {from}->{to} ({reason})");
+        StateChanged?.Invoke();
     }
 
     /// <summary>
