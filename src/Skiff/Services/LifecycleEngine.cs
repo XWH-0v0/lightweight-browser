@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using Microsoft.Web.WebView2.Core;
 using Skiff.Core;
 using Skiff.Core.Lifecycle;
+using Skiff.Core.Player;
 using Skiff.Core.Settings;
 
 namespace Skiff.Services;
@@ -211,7 +212,12 @@ public sealed class LifecycleEngine : IDisposable
         }
 
         var monitor = _tabs.GetMonitor(tab.TabId);
-        var isAudible = core?.IsDocumentPlayingAudio ?? false;
+        var player = monitor?.LatestState;
+
+        // CoreWebView2.IsDocumentPlayingAudio is false for a hidden controller
+        // even while the page plays (real-machine round 3), so combine it with
+        // the probe's per-second player snapshot.
+        var isAudible = Audibility.IsAudible(core?.IsDocumentPlayingAudio ?? false, player);
         var hasFormInput = monitor?.HasFormInput ?? false;
         var isCapturing = monitor?.IsCapturing ?? false;
         var url = core?.Source;
@@ -248,7 +254,7 @@ public sealed class LifecycleEngine : IDisposable
                 activeAction = "resume:active";
             }
 
-            TraceTick(tab, signals, current, next, activeAction, controller, core, "active-tab");
+            TraceTick(tab, signals, current, next, activeAction, controller, core, player, "active-tab");
             return;
         }
 
@@ -260,7 +266,7 @@ public sealed class LifecycleEngine : IDisposable
             // real transitions in the diagnostics ring. A failed earlier action
             // did not advance the stored state, so its retry still differs and
             // falls through here.
-            TraceTick(tab, signals, current, next, "skip:same-state", controller, core, string.Empty);
+            TraceTick(tab, signals, current, next, "skip:same-state", controller, core, player, string.Empty);
             return;
         }
 
@@ -281,7 +287,7 @@ public sealed class LifecycleEngine : IDisposable
                 break;
         }
 
-        TraceTick(tab, signals, current, next, action, controller, core, string.Empty);
+        TraceTick(tab, signals, current, next, action, controller, core, player, string.Empty);
     }
 
     /// <summary>Writes one tick row to the env-gated trace (no-op when disabled).</summary>
@@ -293,8 +299,20 @@ public sealed class LifecycleEngine : IDisposable
         string action,
         CoreWebView2Controller? controller,
         CoreWebView2? core,
+        PlayerState? player,
         string detail)
     {
+        // Keep the base 18-column format; append the player-only audibility
+        // breakdown to the free-form detail column so the root-cause signal is
+        // visible without changing parsers.
+        var playerDetail = player is null
+            ? "playerAudible=False playerPaused=- playerMuted=- playerVolume=-"
+            : "playerAudible=" + (Audibility.IsAudible(false, player) ? "True" : "False")
+                + " playerPaused=" + (player.Paused ? "True" : "False")
+                + " playerMuted=" + (player.Muted ? "True" : "False")
+                + " playerVolume=" + player.Volume.ToString(CultureInfo.InvariantCulture);
+        var mergedDetail = string.IsNullOrEmpty(detail) ? playerDetail : detail + " " + playerDetail;
+
         _trace?.WriteTick(
             tab.TabId,
             signals.IsActive,
@@ -311,7 +329,7 @@ public sealed class LifecycleEngine : IDisposable
             core is not null,
             core?.IsSuspended ?? false,
             controller?.IsVisible ?? false,
-            detail);
+            mergedDetail);
     }
 
     private string ApplyLow(string tabId, CoreWebView2 core, TabLifecycleState from, TabSignals signals)

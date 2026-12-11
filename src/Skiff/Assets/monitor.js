@@ -5,8 +5,8 @@
 // Contract, once per second. The v0/v1 messages below are unchanged; v2 only
 // adds the longtask signal:
 //   - player (only while the page has a "main" video):
-//       { type: "player", url, currentTime, playbackRate, volume, muted, fullscreen,
-//         partIndex, qualityLabel, readyState, bufferedEnd }
+//       { type: "player", url, currentTime, playbackRate, volume, muted, paused,
+//         fullscreen, partIndex, qualityLabel, readyState, bufferedEnd }
 //     No main video -> no player message. MonitorScript clears its cache on
 //     navigation, so "no message" is what a non-video page or a player rewrite
 //     looks like.
@@ -169,6 +169,7 @@
                     playbackRate: video.playbackRate,
                     volume: video.volume,
                     muted: !!video.muted,
+                    paused: !!video.paused,
                     fullscreen: readFullscreen(),
                     partIndex: readPartIndex(),
                     qualityLabel: readQualityLabel(),

@@ -24,6 +24,31 @@ public class PlayerStateTests
     }
 
     [Fact]
+    public void Parse_Paused_Reads_Present_Value()
+    {
+        var s = PlayerState.Parse(Json(o => o["paused"] = false));
+        Assert.NotNull(s);
+        Assert.False(s!.Paused);
+    }
+
+    [Fact]
+    public void Parse_Paused_Defaults_True_When_Absent()
+    {
+        // Older monitor messages (and player messages from before the paused
+        // field) must stay parseable; unknown pause state is treated as paused
+        // so a stale message can never create an audibility exemption.
+        var s = PlayerState.Parse(FullMessage);
+        Assert.NotNull(s);
+        Assert.True(s!.Paused);
+    }
+
+    [Fact]
+    public void Parse_Malformed_Paused_Returns_Null()
+    {
+        Assert.Null(PlayerState.Parse(Json(o => o["paused"] = "false")));
+    }
+
+    [Fact]
     public void Parse_Missing_Video_Fields_Returns_Null()
     {
         Assert.Null(PlayerState.Parse("""{"type":"player"}"""));

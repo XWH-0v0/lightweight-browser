@@ -15,6 +15,7 @@ namespace Skiff.Core.Player;
 /// <param name="Fullscreen">Whether the page is in fullscreen.</param>
 /// <param name="PartIndex">0-based part index; 0 for single-part pages or when the site has no part parameter.</param>
 /// <param name="QualityLabel">Site-provided quality label (e.g. "1080P") when discoverable; otherwise <c>null</c>.</param>
+/// <param name="Paused">Whether the main video is paused. Defaults to <c>true</c> when a message predates the field, so an unknown pause state can never fabricate an audibility exemption.</param>
 public record PlayerState(
     string Url,
     double CurrentTime,
@@ -23,7 +24,8 @@ public record PlayerState(
     bool Muted,
     bool Fullscreen,
     int PartIndex,
-    string? QualityLabel)
+    string? QualityLabel,
+    bool Paused = true)
 {
     /// <summary>Upper bound of the supported playback-rate range, inclusive.</summary>
     private const double MaxPlaybackRate = 16.0;
@@ -34,7 +36,9 @@ public record PlayerState(
     /// required field of the wrong type, or carries an out-of-range value:
     /// <c>playbackRate</c> must be in (0, 16], <c>volume</c> in [0, 1] and
     /// <c>currentTime</c> ≥ 0. Unknown extra fields (<c>type</c>,
-    /// <c>readyState</c>, <c>bufferedEnd</c>, …) are ignored.
+    /// <c>readyState</c>, <c>bufferedEnd</c>, …) are ignored. <c>paused</c> is
+    /// optional for compatibility with messages from before it was reported;
+    /// when absent <see cref="Paused"/> is <c>true</c>.
     /// </summary>
     public static PlayerState? Parse(string json)
     {
@@ -81,6 +85,14 @@ public record PlayerState(
                 return null;
             }
 
+            // Optional: older messages (and older monitor.js builds) omit paused.
+            // Absent means "unknown", which is conservatively treated as paused.
+            var paused = true;
+            if (root.TryGetProperty("paused", out _) && !TryGetBoolean(root, "paused", out paused))
+            {
+                return null;
+            }
+
             return new PlayerState(
                 url,
                 currentTime,
@@ -89,7 +101,8 @@ public record PlayerState(
                 muted,
                 fullscreen,
                 partIndex,
-                GetQualityLabel(root));
+                GetQualityLabel(root),
+                paused);
         }
         catch (Exception)
         {
