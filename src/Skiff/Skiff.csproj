@@ -13,6 +13,8 @@
     <!-- Page-side probe injected into every document by MonitorScript. Embedded so
          it is always present next to the app regardless of working directory. -->
     <EmbeddedResource Include="Assets\monitor.js" LogicalName="Skiff.Assets.monitor.js" />
+    <!-- App icon (draft A 轻舟·夜航, user-picked 2026-12-12): exe icon + WPF window icon. -->
+    <Resource Include="Assets\skiff.ico" />
   </ItemGroup>
 
   <PropertyGroup>
@@ -21,6 +23,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
+    <ApplicationIcon>Assets\skiff.ico</ApplicationIcon>
   </PropertyGroup>
 
   <!-- Publish configuration (Task 13): one self-contained Skiff.exe that carries the
