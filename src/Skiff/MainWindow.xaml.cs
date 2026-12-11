@@ -1,47 +1,72 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Threading;
 using Microsoft.Web.WebView2.Core;
-using Microsoft.Web.WebView2.Wpf;
+using Skiff.Core;
+using Skiff.Core.Bookmarks;
 using Skiff.Core.Memory;
+using Skiff.Core.Session;
 using Skiff.Services;
 
 namespace Skiff;
 
 /// <summary>
-/// Single-tab browser shell: address bar, one active WebView2 view, the bottom
+/// Multi-tab browser shell: tab strip, address bar, bookmark bar, the bottom
 /// status bar (memory sampling + hot-restart progress) and the M0-3 prototype
-/// hot-restart button.
+/// hot-restart button. Web content is hosted by <see cref="BrowserSurface"/>, one
+/// raw WebView2 controller per tab from the single shared environment.
 /// </summary>
 public partial class MainWindow : Window
 {
     private const string StartupUrl = "https://www.bilibili.com";
     private static readonly TimeSpan MemorySampleInterval = TimeSpan.FromSeconds(10);
 
+    /// <summary>Coalesces the frequent TabsChanged bursts (redirects, SPA URL changes) into one write.</summary>
+    private static readonly TimeSpan SessionSaveDelay = TimeSpan.FromSeconds(1);
+
     /// <summary>How many completed restart outcomes stay on the persistent line.</summary>
     private const int RestartHistoryLimit = 3;
 
+    private const int VkControl = 0x11;
+    private const int VkMenu = 0x12;
+    private const int VkLeft = 0x25;
+    private const int VkRight = 0x27;
+    private const int VkD = 0x44;
+    private const int VkF5 = 0x74;
+    private const int VkL = 0x4C;
+    private const int VkT = 0x54;
+    private const int VkW = 0x57;
+
     private readonly TabMemoryAggregator _memoryAggregator = new();
     private readonly List<string> _restartHistory = new();
+    private readonly ObservableCollection<TabItemViewModel> _tabItems = [];
+    private readonly ObservableCollection<BookmarkItemViewModel> _bookmarkItems = [];
+    private readonly List<Bookmark> _bookmarks = [];
+
     private CoreWebView2Environment? _environment;
     private IProcessAccounting? _processAccounting;
     private DispatcherTimer? _memoryTimer;
+    private DispatcherTimer? _sessionSaveTimer;
     private bool _samplingMemory;
-
-    // The active view can be replaced by a hot restart; Browser is only the
-    // initial (XAML) instance. Everything else must use _activeBrowser.
-    private WebView2? _activeBrowser;
-    private MonitorScript? _monitor;
+    private TabManager? _tabs;
     private HotRestartService? _hotRestart;
     private bool _restarting;
+    private string? _renderedActiveTabId;
+    private bool _closing;
 
     public MainWindow()
     {
         InitializeComponent();
         AddressBar.Text = StartupUrl;
+        TabStrip.ItemsSource = _tabItems;
+        BookmarkBar.ItemsSource = _bookmarkItems;
     }
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
@@ -49,14 +74,37 @@ public partial class MainWindow : Window
         try
         {
             _environment = await WebView2Host.EnsureEnvironmentAsync();
-            await Browser.EnsureCoreWebView2Async(_environment);
-            _activeBrowser = Browser;
-            Browser.CoreWebView2.SourceChanged += ActiveBrowser_SourceChanged;
+            if (_closing)
+            {
+                return;
+            }
 
-            _monitor = new MonitorScript(Browser.CoreWebView2);
-            await _monitor.InstallAsync();
+            // Force the HwndHost's child window into existence before the first
+            // controller is created; WebView2 controllers need their parent HWND.
+            BrowserHost.UpdateLayout();
+            if (BrowserHost.BrowserHostHwnd == IntPtr.Zero)
+            {
+                // HwndHost builds its window on the first realized layout pass;
+                // give the loaded-priority queue one turn before failing.
+                await Dispatcher.Yield(DispatcherPriority.Loaded);
+                BrowserHost.UpdateLayout();
+            }
 
-            Navigate(StartupUrl);
+            if (BrowserHost.BrowserHostHwnd == IntPtr.Zero)
+            {
+                throw new InvalidOperationException("浏览区域窗口尚未创建（HwndHost 未初始化）。");
+            }
+
+            _tabs = new TabManager(BrowserHost, OnTabManagerLog);
+            _tabs.TabsChanged += Tabs_TabsChanged;
+            _tabs.AcceleratorKeyPressed += Tabs_AcceleratorKeyPressed;
+
+            _sessionSaveTimer = new DispatcherTimer { Interval = SessionSaveDelay };
+            _sessionSaveTimer.Tick += SessionSaveTimer_Tick;
+
+            LoadBookmarks();
+            RestoreSession();
+
             _processAccounting = new ProcessAccounting(_environment);
             _hotRestart = new HotRestartService(_environment, ShowRestartStatus);
             HotRestartButton.IsEnabled = true;
@@ -73,6 +121,144 @@ public partial class MainWindow : Window
         }
     }
 
+    private void Window_Closing(object? sender, CancelEventArgs e)
+    {
+        if (_closing)
+        {
+            return;
+        }
+
+        _closing = true;
+        _sessionSaveTimer?.Stop();
+        _memoryTimer?.Stop();
+
+        // Persist the final tab list (including an empty one) and release every
+        // controller so the shared WebView2 browser process can shut down.
+        SaveSession();
+        _tabs?.Dispose();
+        try
+        {
+            BrowserHost.Dispose();
+        }
+        catch (Exception ex)
+        {
+            // Host teardown is best effort; the window close continues regardless.
+            Debug.WriteLine($"[shell] browser host dispose failed: {ex}");
+        }
+    }
+
+    // ---- tab strip ------------------------------------------------------
+
+    private void Tabs_TabsChanged()
+    {
+        RefreshTabStrip();
+        ScheduleSessionSave();
+    }
+
+    private void RefreshTabStrip()
+    {
+        if (_tabs is null)
+        {
+            return;
+        }
+
+        var activeId = _tabs.ActiveTabId;
+        var activeChanged = !string.Equals(activeId, _renderedActiveTabId, StringComparison.Ordinal);
+
+        _tabItems.Clear();
+        foreach (var tab in _tabs.Tabs)
+        {
+            var title = _tabs.GetTitle(tab.TabId);
+            if (string.IsNullOrWhiteSpace(title))
+            {
+                title = tab.Url;
+            }
+
+            _tabItems.Add(new TabItemViewModel(tab.TabId, title, tab.IsPinned, tab.TabId == activeId));
+        }
+
+        _renderedActiveTabId = activeId;
+
+        var active = _tabs.ActiveTab;
+        if (active is null)
+        {
+            Title = "轻舟 Skiff";
+            return;
+        }
+
+        var activeTitle = _tabs.GetTitle(active.TabId);
+        Title = string.IsNullOrWhiteSpace(activeTitle)
+            ? "轻舟 Skiff"
+            : $"{activeTitle} - 轻舟 Skiff";
+
+        // Do not clobber what the user is typing; activation always refreshes.
+        if (activeChanged || !AddressBar.IsKeyboardFocusWithin)
+        {
+            AddressBar.Text = active.Url;
+        }
+    }
+
+    private void TabItem_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_restarting || sender is not FrameworkElement { Tag: string tabId })
+        {
+            return;
+        }
+
+        try
+        {
+            _tabs?.ActivateTab(tabId);
+        }
+        catch (ArgumentException)
+        {
+            // The tab was closed between the click and the dispatch.
+        }
+    }
+
+    private void TabCloseButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_restarting || sender is not FrameworkElement { Tag: string tabId })
+        {
+            return;
+        }
+
+        CloseTab(tabId);
+    }
+
+    private void CloseTab(string tabId)
+    {
+        var tabs = _tabs;
+        if (tabs is null)
+        {
+            return;
+        }
+
+        tabs.CloseTab(tabId);
+        if (tabs.Count == 0)
+        {
+            // Browsers close the window with their last tab; the session is saved
+            // empty (next launch falls back to the startup page).
+            Close();
+        }
+    }
+
+    private void NewTabButton_Click(object sender, RoutedEventArgs e) => NewTab();
+
+    private void NewTab()
+    {
+        var tabs = _tabs;
+        if (tabs is null)
+        {
+            return;
+        }
+
+        var tab = tabs.CreateTab(TabManager.BlankUrl);
+        tabs.ActivateTab(tab.TabId);
+        FocusAddressBar();
+    }
+
+    // ---- address bar / navigation --------------------------------------
+
     private void NavigateButton_Click(object sender, RoutedEventArgs e) => Navigate(AddressBar.Text);
 
     private void AddressBar_KeyDown(object sender, KeyEventArgs e)
@@ -83,23 +269,380 @@ public partial class MainWindow : Window
         }
     }
 
-    private void ActiveBrowser_SourceChanged(object? sender, CoreWebView2SourceChangedEventArgs e)
+    private CoreWebView2? ActiveCore =>
+        _tabs?.ActiveTab is { } tab ? _tabs.GetCore(tab.TabId) : null;
+
+    private void Navigate(string input)
     {
-        AddressBar.Text = (sender as CoreWebView2)?.Source ?? string.Empty;
+        var core = ActiveCore;
+        if (core is null || !TryNormalizeUrl(input, out var uri))
+        {
+            return;
+        }
+
+        core.Navigate(uri.AbsoluteUri);
+    }
+
+    private static bool TryNormalizeUrl(string input, [NotNullWhen(true)] out Uri? uri)
+    {
+        uri = null;
+        var text = input.Trim();
+        if (text.Length == 0)
+        {
+            return false;
+        }
+
+        if (!text.Contains("://", StringComparison.Ordinal))
+        {
+            text = "https://" + text;
+        }
+
+        return Uri.TryCreate(text, UriKind.Absolute, out uri)
+            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
+    }
+
+    // ---- shortcuts ------------------------------------------------------
+
+    private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (TryHandleShortcut(KeyInterop.VirtualKeyFromKey(key), IsKeyDown(VkControl), IsKeyDown(VkMenu)))
+        {
+            e.Handled = true;
+        }
     }
 
     /// <summary>
-    /// M0-3 prototype: capture the current main-video state with the monitor, then
-    /// prewarm an offscreen-but-live replacement view, swap it in and dispose the
-    /// old one. The service reports each step through <see cref="ShowRestartStatus"/>
-    /// so the real-machine validation can record the ?t= conclusion and interruption
-    /// time; the completed outcome is also appended to the persistent
-    /// <see cref="RestartHistory"/> line.
+    /// Shortcuts pressed while web content has focus. Windowed WebView2 blocks the
+    /// browser process until this handler returns, and cross-process calls fail in
+    /// that window, so only mark the key handled here and run the tab operation on
+    /// the dispatcher right after. The modifier state is captured now because the
+    /// user may release the keys before the dispatcher runs the action.
+    /// </summary>
+    private void Tabs_AcceleratorKeyPressed(CoreWebView2AcceleratorKeyPressedEventArgs e)
+    {
+        if (e.KeyEventKind is not (CoreWebView2KeyEventKind.KeyDown or CoreWebView2KeyEventKind.SystemKeyDown))
+        {
+            return;
+        }
+
+        var virtualKey = (int)e.VirtualKey;
+        var control = IsKeyDown(VkControl);
+        var alt = IsKeyDown(VkMenu);
+        if (!IsShortcutKey(virtualKey, control, alt))
+        {
+            return;
+        }
+
+        e.Handled = true;
+        Dispatcher.BeginInvoke(new Action(() => TryHandleShortcut(virtualKey, control, alt)));
+    }
+
+    private static bool IsShortcutKey(int virtualKey, bool control, bool alt)
+    {
+        if (control && !alt
+            && virtualKey is VkT or VkW or VkL or VkD)
+        {
+            return true;
+        }
+
+        if (alt && !control
+            && virtualKey is VkLeft or VkRight)
+        {
+            return true;
+        }
+
+        return virtualKey == VkF5;
+    }
+
+    private bool TryHandleShortcut(int virtualKey, bool control, bool alt)
+    {
+        if (IsShortcutKey(virtualKey, control, alt))
+        {
+            switch (virtualKey)
+            {
+                case VkT:
+                    NewTab();
+                    return true;
+                case VkW:
+                    if (_tabs?.ActiveTab is { } activeTab)
+                    {
+                        if (_restarting)
+                        {
+                            ShowShellStatus("热重启进行中，暂时不能关闭标签。");
+                        }
+                        else
+                        {
+                            CloseTab(activeTab.TabId);
+                        }
+                    }
+
+                    return true;
+                case VkL:
+                    FocusAddressBar();
+                    return true;
+                case VkD:
+                    AddBookmark();
+                    return true;
+                case VkF5:
+                    ActiveCore?.Reload();
+                    return true;
+                case VkLeft:
+                    if (ActiveCore is { CanGoBack: true } backCore)
+                    {
+                        backCore.GoBack();
+                    }
+
+                    return true;
+                case VkRight:
+                    if (ActiveCore is { CanGoForward: true } forwardCore)
+                    {
+                        forwardCore.GoForward();
+                    }
+
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void FocusAddressBar()
+    {
+        AddressBar.Focus();
+        AddressBar.SelectAll();
+    }
+
+    private static bool IsKeyDown(int virtualKey) => (GetKeyState(virtualKey) & 0x8000) != 0;
+
+    [DllImport("user32.dll")]
+    private static extern short GetKeyState(int virtualKey);
+
+    // ---- bookmarks ------------------------------------------------------
+
+    private void LoadBookmarks()
+    {
+        try
+        {
+            var path = SkiffPaths.BookmarksPath;
+            if (File.Exists(path))
+            {
+                _bookmarks.AddRange(BookmarkStore.Deserialize(File.ReadAllText(path)));
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowShellStatus($"书签读取失败：{ex.Message}");
+            Debug.WriteLine($"[bookmarks] load failed: {ex}");
+        }
+
+        RefreshBookmarkBar();
+    }
+
+    private void AddBookmarkButton_Click(object sender, RoutedEventArgs e) => AddBookmark();
+
+    private void AddBookmark()
+    {
+        var tabs = _tabs;
+        if (tabs?.ActiveTab is not { } active)
+        {
+            return;
+        }
+
+        var url = tabs.GetCore(active.TabId)?.Source ?? active.Url;
+        if (string.IsNullOrWhiteSpace(url)
+            || string.Equals(url, TabManager.BlankUrl, StringComparison.OrdinalIgnoreCase))
+        {
+            ShowShellStatus("当前页面没有可收藏的地址。");
+            return;
+        }
+
+        var title = tabs.GetTitle(active.TabId);
+        if (string.IsNullOrWhiteSpace(title) || string.Equals(title, url, StringComparison.Ordinal))
+        {
+            title = url;
+        }
+
+        // Re-bookmarking the same URL updates its title instead of duplicating it.
+        var existing = _bookmarks.FindIndex(
+            bookmark => string.Equals(bookmark.Url, url, StringComparison.OrdinalIgnoreCase));
+        if (existing >= 0)
+        {
+            _bookmarks[existing] = new Bookmark(title, url);
+        }
+        else
+        {
+            _bookmarks.Add(new Bookmark(title, url));
+        }
+
+        RefreshBookmarkBar();
+        SaveBookmarks();
+        ShowShellStatus(existing >= 0 ? "已更新书签。" : "已添加书签。");
+    }
+
+    private void BookmarkItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: string url })
+        {
+            Navigate(url);
+        }
+    }
+
+    private void RefreshBookmarkBar()
+    {
+        _bookmarkItems.Clear();
+        foreach (var bookmark in _bookmarks)
+        {
+            _bookmarkItems.Add(new BookmarkItemViewModel(bookmark.Title, bookmark.Url));
+        }
+    }
+
+    private void SaveBookmarks()
+    {
+        try
+        {
+            WriteFileAtomically(SkiffPaths.BookmarksPath, BookmarkStore.Serialize(_bookmarks));
+        }
+        catch (Exception ex)
+        {
+            // A failed bookmark write must not take the shell down.
+            ShowShellStatus($"书签保存失败：{ex.Message}");
+            Debug.WriteLine($"[bookmarks] save failed: {ex}");
+        }
+    }
+
+    // ---- session restore / save ----------------------------------------
+
+    private void RestoreSession()
+    {
+        var tabs = _tabs;
+        if (tabs is null)
+        {
+            return;
+        }
+
+        var restored = 0;
+        try
+        {
+            var path = SkiffPaths.SessionPath;
+            if (File.Exists(path))
+            {
+                var json = File.ReadAllText(path);
+                foreach (var tab in SessionStore.Deserialize(json))
+                {
+                    if (string.IsNullOrWhiteSpace(tab.Url))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        tabs.CreateTab(tab.Url, tab.IsPinned);
+                        restored++;
+                    }
+                    catch (ArgumentException)
+                    {
+                        // A corrupt entry (rejected by CreateTab) is skipped instead
+                        // of aborting the rest of the session.
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowShellStatus($"会话恢复失败：{ex.Message}");
+            Debug.WriteLine($"[session] restore failed: {ex}");
+        }
+
+        if (restored == 0)
+        {
+            tabs.CreateTab(StartupUrl);
+            return;
+        }
+
+        ShowShellStatus($"已恢复 {restored} 个标签。");
+    }
+
+    private void ScheduleSessionSave()
+    {
+        if (_sessionSaveTimer is null || _closing)
+        {
+            return;
+        }
+
+        _sessionSaveTimer.Stop();
+        _sessionSaveTimer.Start();
+    }
+
+    private void SessionSaveTimer_Tick(object? sender, EventArgs e)
+    {
+        _sessionSaveTimer?.Stop();
+        SaveSession();
+    }
+
+    private void SaveSession()
+    {
+        var tabs = _tabs;
+        if (tabs is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var session = tabs.Tabs
+                .Select(tab => new SessionTab(tab.Url, tab.IsPinned, ScrollY: 0))
+                .ToArray();
+            WriteFileAtomically(SkiffPaths.SessionPath, SessionStore.Serialize(session));
+        }
+        catch (Exception ex)
+        {
+            // SessionStore.Save/this write throws on IO errors; surface it instead
+            // of crashing and keep browsing.
+            ShowShellStatus($"会话保存失败：{ex.Message}");
+            Debug.WriteLine($"[session] save failed: {ex}");
+        }
+    }
+
+    /// <summary>
+    /// Writes through a sibling temp file so a crash mid-write cannot leave a
+    /// half-written session/bookmark file (a corrupt file is tolerated anyway).
+    /// </summary>
+    private static void WriteFileAtomically(string path, string contents)
+    {
+        var directory = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        var tempPath = path + ".tmp";
+        File.WriteAllText(tempPath, contents);
+        File.Move(tempPath, path, overwrite: true);
+    }
+
+    // ---- hot restart (M0-3 prototype, active tab only) ------------------
+
+    /// <summary>
+    /// Captures the active tab's main-video state with its monitor, prewarms a
+    /// replacement controller in the shared environment, waits for it to reach
+    /// the captured position, swaps it in and releases the old controller. The
+    /// service reports each step through <see cref="ShowRestartStatus"/>; the
+    /// completed outcome is also appended to <see cref="RestartHistory"/>.
     /// </summary>
     private async void HotRestartButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_restarting || _hotRestart is null || _activeBrowser is null || _monitor is null)
+        var tabs = _tabs;
+        if (_restarting || _hotRestart is null || tabs?.ActiveTab is not { } active)
         {
+            return;
+        }
+
+        var controller = tabs.GetController(active.TabId);
+        var monitor = tabs.GetMonitor(active.TabId);
+        if (controller is null || monitor is null)
+        {
+            ShowShellStatus("当前标签尚未就绪，无法热重启。");
             return;
         }
 
@@ -107,20 +650,30 @@ public partial class MainWindow : Window
         HotRestartButton.IsEnabled = false;
         try
         {
-            var result = await _hotRestart.RestartAsync(_activeBrowser, _monitor, BrowserContainer);
-            if (!result.Succeeded || result.View is null || result.Monitor is null)
+            var result = await _hotRestart.RestartAsync(controller, monitor, tabs.Surface);
+            if (!result.Succeeded || result.Controller is null || result.Monitor is null)
             {
-                // The old view was left active; the service already logged why.
+                // The old controller was left active; the service already logged why.
                 var aborted = $"热重启中止：{result.Detail}";
                 RestartStatus.Text = aborted;
                 AppendRestartHistory(aborted);
                 return;
             }
 
-            _monitor = result.Monitor;
-            _activeBrowser = result.View;
-            _activeBrowser.CoreWebView2.SourceChanged += ActiveBrowser_SourceChanged;
-            AddressBar.Text = _activeBrowser.CoreWebView2.Source ?? string.Empty;
+            try
+            {
+                tabs.AdoptController(active.TabId, result.Controller, result.Monitor);
+            }
+            catch (ArgumentException)
+            {
+                // The tab was closed while the restart was waiting for the prewarm;
+                // release the new controller instead of leaking its processes.
+                DisposeOrphan(result.Controller, result.Monitor);
+                ShowShellStatus("标签已关闭，热重启结果已释放。");
+                return;
+            }
+
+            AddressBar.Text = result.Controller.CoreWebView2?.Source ?? active.Url;
             var completed =
                 $"热重启完成（{PathLabel(result.Path)}，{result.Elapsed.TotalSeconds:F1}s）：{result.Detail}";
             RestartStatus.Text = completed;
@@ -144,6 +697,27 @@ public partial class MainWindow : Window
     {
         RestartStatus.Text = line;
         Debug.WriteLine(line);
+    }
+
+    private static void DisposeOrphan(CoreWebView2Controller controller, MonitorScript monitor)
+    {
+        try
+        {
+            monitor.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[restart] orphan monitor dispose failed: {ex}");
+        }
+
+        try
+        {
+            controller.Close();
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[restart] orphan controller close failed: {ex}");
+        }
     }
 
     /// <summary>
@@ -170,10 +744,22 @@ public partial class MainWindow : Window
         _ => "无恢复路径",
     };
 
+    private void ShowShellStatus(string message)
+    {
+        ShellStatus.Text = $"[{DateTime.Now:HH:mm:ss}] {message}";
+        Debug.WriteLine($"[shell] {message}");
+    }
+
+    private void OnTabManagerLog(string message) => Debug.WriteLine(message);
+
+    // ---- memory HUD (unchanged from M0: active-tab attribution) --------
+
     /// <summary>
-    /// M0-1b prototype: samples process memory every 10 seconds and shows the
-    /// aggregate for the single tab plus the per-kind breakdown (needed to judge
-    /// whether the number is the right order of magnitude vs. Edge Shift+Esc).
+    /// Samples process memory every 10 seconds and shows the aggregate the
+    /// accounting maps to the "main" tab plus the per-kind breakdown. Multi-tab
+    /// limitation (Task 8): ProcessAccounting still maps every renderer to
+    /// "main", so this HUD shows the whole environment's renderers, not just the
+    /// active tab; per-tab frame maps arrive with the lifecycle engine task.
     /// </summary>
     private void StartMemorySampling()
     {
@@ -240,32 +826,23 @@ public partial class MainWindow : Window
 
     private static string FormatMegabytes(long bytes) =>
         (bytes / (1024.0 * 1024.0)).ToString("F1", CultureInfo.InvariantCulture) + " MB";
+}
 
-    private void Navigate(string input)
-    {
-        if (_activeBrowser?.CoreWebView2 is null || !TryNormalizeUrl(input, out var uri))
-        {
-            return;
-        }
+/// <summary>Tab-strip row. Rebuilt from <see cref="TabManager.Tabs"/> on every change.</summary>
+public sealed class TabItemViewModel(string tabId, string title, bool isPinned, bool isActive)
+{
+    public string TabId { get; } = tabId;
 
-        _activeBrowser.CoreWebView2.Navigate(uri.AbsoluteUri);
-    }
+    /// <summary>Title with a pin marker so pinned/restored tabs are recognisable.</summary>
+    public string Title { get; } = isPinned ? "📌 " + title : title;
 
-    private static bool TryNormalizeUrl(string input, [NotNullWhen(true)] out Uri? uri)
-    {
-        uri = null;
-        var text = input.Trim();
-        if (text.Length == 0)
-        {
-            return false;
-        }
+    public bool IsActive { get; } = isActive;
+}
 
-        if (!text.Contains("://", StringComparison.Ordinal))
-        {
-            text = "https://" + text;
-        }
+/// <summary>Bookmark-bar row; <see cref="Url"/> is passed to navigation on click.</summary>
+public sealed class BookmarkItemViewModel(string title, string url)
+{
+    public string Title { get; } = string.IsNullOrWhiteSpace(title) ? url : title;
 
-        return Uri.TryCreate(text, UriKind.Absolute, out uri)
-            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
-    }
+    public string Url { get; } = url;
 }

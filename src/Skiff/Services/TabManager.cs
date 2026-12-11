@@ -1,0 +1,541 @@
+using System.Diagnostics;
+using Microsoft.Web.WebView2.Core;
+using DrawingRectangle = System.Drawing.Rectangle;
+
+namespace Skiff.Services;
+
+/// <summary>
+/// One tab as exposed to the rest of the shell and to later lifecycle/restart
+/// tasks: a stable id, the current URL and the pinned flag that session restore
+/// must preserve. The record is immutable; a tab's URL change replaces it.
+/// </summary>
+public record TabRecord(string TabId, string Url, bool IsPinned);
+
+/// <summary>
+/// Owns the tab list and exactly one <see cref="CoreWebView2Controller"/> per
+/// tab. All controllers are created through <see cref="WebView2Host"/> (one
+/// shared environment, one browser process group) and parented to the single
+/// <see cref="BrowserSurface"/> HWND.
+///
+/// Contract (Task 9/11/12 consume this):
+/// <list type="bullet">
+/// <item><see cref="CreateTab(string)"/> rejects a null/empty/whitespace URL with
+/// <see cref="ArgumentException"/> and returns immediately; the controller is
+/// created asynchronously, so <see cref="GetController"/> returns <c>null</c>
+/// until that tab finishes initializing. A tab whose controller fails to
+/// initialize stays in the list (with its URL) so the user can retry/reload.</item>
+/// <item><see cref="CloseTab"/> disposes the tab's monitor and controller; an
+/// unknown tab id is a no-op (closing is idempotent).</item>
+/// <item><see cref="ActivateTab"/> only swaps controller visibility and focus —
+/// no page is reloaded. An unknown tab id throws <see cref="ArgumentException"/>.</item>
+/// <item><see cref="TabsChanged"/> fires on create/close/activate/URL/title
+/// changes and drives both the tab-strip refresh and the debounced session save.</item>
+/// </list>
+/// Must be used on the WPF UI thread: WebView2 controllers are UI-thread affine.
+/// </summary>
+public sealed class TabManager : IDisposable
+{
+    /// <summary>URL used for a new empty tab (Ctrl+T); still a valid non-blank URL.</summary>
+    public const string BlankUrl = "about:blank";
+
+    private const string LoadingTitle = "新标签";
+
+    private readonly BrowserSurface _surface;
+    private readonly Action<string> _log;
+    private readonly List<TabEntry> _entries = [];
+    private string? _activeTabId;
+    private bool _disposed;
+
+    /// <param name="surface">The HWND-backed browser area; its window must be created (window loaded) before the first tab is created.</param>
+    /// <param name="log">Optional diagnostic sink (Debug output by default).</param>
+    public TabManager(BrowserSurface surface, Action<string>? log = null)
+    {
+        _surface = surface ?? throw new ArgumentNullException(nameof(surface));
+        _log = log ?? (message => Debug.WriteLine(message));
+        _surface.LayoutChanged += Surface_LayoutChanged;
+    }
+
+    /// <summary>
+    /// Raised whenever the set of tabs, the active tab, a tab URL or a tab title
+    /// changed. The session writer listens to it (debounced by the caller).
+    /// </summary>
+    public event Action? TabsChanged;
+
+    /// <summary>
+    /// Raised for every WebView2 accelerator key press (Ctrl/Alt combos and keys
+    /// that do not map to a character, e.g. F5) while web content has focus. The
+    /// shell handles its shortcuts here and sets
+    /// <see cref="CoreWebView2AcceleratorKeyPressedEventArgs.Handled"/>.
+    /// </summary>
+    public event Action<CoreWebView2AcceleratorKeyPressedEventArgs>? AcceleratorKeyPressed;
+
+    /// <summary>Ordered snapshot of the tab list.</summary>
+    public IReadOnlyList<TabRecord> Tabs => _entries.Select(entry => entry.Record).ToArray();
+
+    /// <summary>The tab whose controller is currently visible, or <c>null</c> when there are no tabs.</summary>
+    public TabRecord? ActiveTab => Find(_activeTabId)?.Record;
+
+    /// <summary>Id of the active tab, or <c>null</c> when there are no tabs.</summary>
+    public string? ActiveTabId => _activeTabId;
+
+    public int Count => _entries.Count;
+
+    /// <summary>The WPF browser area; the hot-restart service creates prewarm controllers in it.</summary>
+    public BrowserSurface Surface => _surface;
+
+    /// <summary>
+    /// Creates a tab and starts loading <paramref name="url"/>. Throws
+    /// <see cref="ArgumentException"/> for a null/empty/whitespace URL (a tab
+    /// without a URL cannot be session-restored and cannot be navigated).
+    /// </summary>
+    public TabRecord CreateTab(string url) => CreateTab(url, isPinned: false);
+
+    /// <summary>
+    /// Creates a tab, optionally restoring its pinned flag. The overload exists
+    /// for session restore; normal user-created tabs are not pinned.
+    /// </summary>
+    public TabRecord CreateTab(string url, bool isPinned)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(url);
+        ThrowIfDisposed();
+
+        var entry = new TabEntry(new TabRecord(Guid.NewGuid().ToString("N"), url, isPinned))
+        {
+            Title = url,
+        };
+        _entries.Add(entry);
+        if (_activeTabId is null)
+        {
+            _activeTabId = entry.Record.TabId;
+        }
+
+        Log($"tab {entry.Record.TabId} created: {url} (pinned={isPinned})");
+        TabsChanged?.Invoke();
+        _ = InitializeTabAsync(entry);
+        return entry.Record;
+    }
+
+    /// <summary>
+    /// Closes a tab, disposing its controller (the point of per-tab controllers:
+    /// leaked renderers/workers/JS heap die with it). Unknown ids are ignored so
+    /// a stale UI click cannot crash the shell. When the active tab is closed the
+    /// neighbour at the same index (else the previous one) is activated.
+    /// </summary>
+    public void CloseTab(string tabId)
+    {
+        if (string.IsNullOrWhiteSpace(tabId))
+        {
+            return;
+        }
+
+        ThrowIfDisposed();
+
+        var index = _entries.FindIndex(entry => entry.Record.TabId == tabId);
+        if (index < 0)
+        {
+            return;
+        }
+
+        var entry = _entries[index];
+        entry.Closed = true;
+        _entries.RemoveAt(index);
+        DisposeEntry(entry);
+        Log($"tab {tabId} closed");
+
+        if (_activeTabId == tabId)
+        {
+            var next = _entries.Count == 0 ? null : _entries[Math.Min(index, _entries.Count - 1)];
+            _activeTabId = next?.Record.TabId;
+            if (next?.Controller is not null)
+            {
+                ShowController(next);
+            }
+        }
+
+        TabsChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// Makes <paramref name="tabId"/> the visible tab. Activation is a visibility
+    /// swap only: the page keeps running and is never reloaded.
+    /// </summary>
+    public void ActivateTab(string tabId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(tabId);
+        ThrowIfDisposed();
+
+        var entry = RequireEntry(tabId);
+        if (_activeTabId == tabId)
+        {
+            return;
+        }
+
+        _activeTabId = tabId;
+        foreach (var candidate in _entries)
+        {
+            if (candidate.Controller is null)
+            {
+                continue;
+            }
+
+            if (candidate == entry)
+            {
+                ShowController(candidate);
+            }
+            else
+            {
+                candidate.Controller.IsVisible = false;
+            }
+        }
+
+        Log($"tab {tabId} activated");
+        TabsChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// The tab's controller, or <c>null</c> while it is still initializing or
+    /// after it failed to initialize.
+    /// </summary>
+    public CoreWebView2Controller? GetController(string tabId) => Find(tabId)?.Controller;
+
+    /// <summary>The tab's CoreWebView2, or <c>null</c> while it is not ready.</summary>
+    public CoreWebView2? GetCore(string tabId) => Find(tabId)?.Controller?.CoreWebView2;
+
+    /// <summary>The monitor probe attached to the tab, or <c>null</c> while it is not ready.</summary>
+    public MonitorScript? GetMonitor(string tabId) => Find(tabId)?.Monitor;
+
+    /// <summary>
+    /// Display title of the tab (page title, falling back to its URL); empty for
+    /// an unknown tab id.
+    /// </summary>
+    public string GetTitle(string tabId) => Find(tabId)?.Title ?? string.Empty;
+
+    /// <summary>
+    /// Replaces the tab's controller/monitor after a hot restart. The service
+    /// has already disposed the previous controller, so the manager only rewires
+    /// its own references and event handlers.
+    /// </summary>
+    public void AdoptController(string tabId, CoreWebView2Controller controller, MonitorScript monitor)
+    {
+        ArgumentNullException.ThrowIfNull(controller);
+        ArgumentNullException.ThrowIfNull(monitor);
+        ThrowIfDisposed();
+
+        var entry = RequireEntry(tabId);
+        entry.Controller = controller;
+        entry.Monitor = monitor;
+        AttachControllerEvents(entry, controller);
+        entry.Title = TitleFrom(controller.CoreWebView2!, entry.Record.Url);
+        ApplyGeometry(controller);
+        if (IsActive(entry))
+        {
+            ShowController(entry);
+        }
+        else
+        {
+            controller.IsVisible = false;
+        }
+
+        SyncRecordFromCore(entry);
+        Log($"tab {tabId} adopted restarted controller");
+        TabsChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// Disposes every tab controller/monitor. Called when the window closes so the
+    /// shared WebView2 browser process shuts down instead of staying alive.
+    /// </summary>
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _surface.LayoutChanged -= Surface_LayoutChanged;
+        foreach (var entry in _entries)
+        {
+            entry.Closed = true;
+            DisposeEntry(entry);
+        }
+
+        _entries.Clear();
+        _activeTabId = null;
+    }
+
+    private async Task InitializeTabAsync(TabEntry entry)
+    {
+        CoreWebView2Controller? controller = null;
+        MonitorScript? monitor = null;
+        try
+        {
+            controller = await WebView2Host.CreateControllerAsync(_surface.BrowserHostHwnd, entry.Record.Url);
+            if (entry.Closed || _disposed)
+            {
+                CloseController(controller);
+                return;
+            }
+
+            var core = controller.CoreWebView2
+                ?? throw new InvalidOperationException("WebView2 controller has no CoreWebView2 instance.");
+            monitor = new MonitorScript(core);
+            await monitor.InstallAsync();
+            if (entry.Closed || _disposed)
+            {
+                monitor.Dispose();
+                CloseController(controller);
+                return;
+            }
+
+            entry.Controller = controller;
+            entry.Monitor = monitor;
+            AttachControllerEvents(entry, controller);
+            entry.Title = TitleFrom(core, entry.Record.Url);
+            ApplyGeometry(controller);
+            if (IsActive(entry))
+            {
+                // Do not take keyboard focus here: initialization completes while
+                // the user may already be typing in the address bar (Ctrl+T).
+                ShowController(entry, moveFocus: false);
+            }
+            else
+            {
+                controller.IsVisible = false;
+            }
+
+            SyncRecordFromCore(entry);
+            Log($"tab {entry.Record.TabId} ready: {entry.Record.Url}");
+            TabsChanged?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            // One tab failing to initialize (e.g. the environment died) must not
+            // take the shell down; keep the tab record so the user can close it.
+            Log($"tab {entry.Record.TabId} initialization failed: {ex.GetType().Name}: {ex.Message}");
+            if (monitor is not null)
+            {
+                try
+                {
+                    monitor.Dispose();
+                }
+                catch (Exception monitorEx)
+                {
+                    Log($"tab {entry.Record.TabId} monitor dispose failed: {monitorEx.Message}");
+                }
+            }
+
+            CloseController(controller);
+            if (!entry.Closed && !_disposed)
+            {
+                entry.Title = "初始化失败";
+                TabsChanged?.Invoke();
+            }
+        }
+    }
+
+    private void AttachControllerEvents(TabEntry entry, CoreWebView2Controller controller)
+    {
+        var core = controller.CoreWebView2!;
+        core.SourceChanged += (_, _) => OnSourceChanged(entry);
+        core.DocumentTitleChanged += (_, _) => OnTitleChanged(entry);
+        controller.AcceleratorKeyPressed += (_, e) => OnAcceleratorKeyPressed(entry, e);
+    }
+
+    private void OnSourceChanged(TabEntry entry)
+    {
+        if (entry.Closed || _disposed)
+        {
+            return;
+        }
+
+        SyncRecordFromCore(entry);
+        TabsChanged?.Invoke();
+    }
+
+    private void OnTitleChanged(TabEntry entry)
+    {
+        if (entry.Closed || _disposed)
+        {
+            return;
+        }
+
+        var core = entry.Controller?.CoreWebView2;
+        if (core is null)
+        {
+            return;
+        }
+
+        var title = TitleFrom(core, entry.Record.Url);
+        if (!string.Equals(title, entry.Title, StringComparison.Ordinal))
+        {
+            entry.Title = title;
+            TabsChanged?.Invoke();
+        }
+    }
+
+    private void OnAcceleratorKeyPressed(TabEntry entry, CoreWebView2AcceleratorKeyPressedEventArgs e)
+    {
+        if (entry.Closed || _disposed)
+        {
+            return;
+        }
+
+        AcceleratorKeyPressed?.Invoke(e);
+    }
+
+    private void SyncRecordFromCore(TabEntry entry)
+    {
+        var source = entry.Controller?.CoreWebView2?.Source;
+        if (!string.IsNullOrWhiteSpace(source)
+            && !string.Equals(source, entry.Record.Url, StringComparison.Ordinal))
+        {
+            entry.Record = entry.Record with { Url = source };
+        }
+    }
+
+    private static string TitleFrom(CoreWebView2 core, string fallbackUrl) =>
+        string.IsNullOrWhiteSpace(core.DocumentTitle) ? fallbackUrl : core.DocumentTitle;
+
+    private void Surface_LayoutChanged()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        foreach (var entry in _entries)
+        {
+            if (entry.Controller is null)
+            {
+                continue;
+            }
+
+            try
+            {
+                ApplyGeometry(entry.Controller);
+            }
+            catch (Exception ex)
+            {
+                // A controller can be mid-teardown; geometry is best effort.
+                Log($"tab {entry.Record.TabId} geometry update failed: {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+    }
+
+    private void ShowController(TabEntry entry, bool moveFocus = true)
+    {
+        var controller = entry.Controller;
+        if (controller is null)
+        {
+            return;
+        }
+
+        ApplyGeometry(controller);
+        controller.IsVisible = true;
+        if (!moveFocus)
+        {
+            return;
+        }
+
+        try
+        {
+            controller.MoveFocus(CoreWebView2MoveFocusReason.Programmatic);
+        }
+        catch (Exception ex)
+        {
+            Log($"tab {entry.Record.TabId} focus failed: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Applies the browser-area size/DPI to one controller. BoundsMode is switched
+    /// to logical pixels first so Bounds can be fed straight from WPF's DIP
+    /// ActualWidth/ActualHeight and RasterizationScale maps them to physical pixels.
+    /// </summary>
+    private void ApplyGeometry(CoreWebView2Controller controller)
+    {
+        var width = Math.Max(1.0, _surface.ActualWidth);
+        var height = Math.Max(1.0, _surface.ActualHeight);
+        controller.BoundsMode = CoreWebView2BoundsMode.UseRasterizationScale;
+        controller.RasterizationScale = _surface.RasterizationScale;
+        controller.Bounds = new DrawingRectangle(
+            0,
+            0,
+            (int)Math.Round(width, MidpointRounding.AwayFromZero),
+            (int)Math.Round(height, MidpointRounding.AwayFromZero));
+    }
+
+    private void DisposeEntry(TabEntry entry)
+    {
+        var monitor = entry.Monitor;
+        entry.Monitor = null;
+        if (monitor is not null)
+        {
+            try
+            {
+                monitor.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Log($"tab {entry.Record.TabId} monitor dispose failed: {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+
+        var controller = entry.Controller;
+        entry.Controller = null;
+        CloseController(controller);
+    }
+
+    private void CloseController(CoreWebView2Controller? controller)
+    {
+        if (controller is null)
+        {
+            return;
+        }
+
+        try
+        {
+            controller.Close();
+        }
+        catch (Exception ex)
+        {
+            // A controller that is already gone needs no cleanup.
+            Log($"controller close failed: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private TabEntry? Find(string? tabId)
+    {
+        if (string.IsNullOrWhiteSpace(tabId))
+        {
+            return null;
+        }
+
+        return _entries.FirstOrDefault(entry => entry.Record.TabId == tabId);
+    }
+
+    private TabEntry RequireEntry(string tabId)
+    {
+        return Find(tabId) ?? throw new ArgumentException($"Unknown tab id '{tabId}'.", nameof(tabId));
+    }
+
+    private bool IsActive(TabEntry entry) => string.Equals(entry.Record.TabId, _activeTabId, StringComparison.Ordinal);
+
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
+
+    private void Log(string message) => _log($"[tabs {DateTime.Now:HH:mm:ss}] {message}");
+
+    private sealed class TabEntry(TabRecord record)
+    {
+        public TabRecord Record { get; set; } = record;
+
+        public string Title { get; set; } = LoadingTitle;
+
+        public CoreWebView2Controller? Controller { get; set; }
+
+        public MonitorScript? Monitor { get; set; }
+
+        public bool Closed { get; set; }
+    }
+}

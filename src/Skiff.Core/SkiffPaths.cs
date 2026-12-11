@@ -5,12 +5,26 @@ namespace Skiff.Core;
 /// </summary>
 public static class SkiffPaths
 {
+    private static readonly string SkiffRoot = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "Skiff");
+
     /// <summary>
     /// WebView2 user data folder (UDF). Every WebView2 controller in the app
     /// must share this folder so that all tabs live in one browser process group.
     /// </summary>
-    public static string UdfPath { get; } = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "Skiff",
-        "UDF");
+    public static string UdfPath { get; } = Path.Combine(SkiffRoot, "UDF");
+
+    /// <summary>
+    /// Ordered tab session written on tab changes and read back on startup
+    /// (see <see cref="Skiff.Core.Session.SessionStore"/>). Deliberately a
+    /// sibling of the UDF: WebView2 owns everything below <see cref="UdfPath"/>.
+    /// </summary>
+    public static string SessionPath { get; } = Path.Combine(SkiffRoot, "session.json");
+
+    /// <summary>
+    /// Bookmark bar contents (see <see cref="Skiff.Core.Bookmarks.BookmarkStore"/>),
+    /// also kept outside the WebView2-owned UDF.
+    /// </summary>
+    public static string BookmarksPath { get; } = Path.Combine(SkiffRoot, "bookmarks.json");
 }

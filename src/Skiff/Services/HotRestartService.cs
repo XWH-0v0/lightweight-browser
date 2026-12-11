@@ -1,10 +1,8 @@
 using System.Diagnostics;
 using System.Globalization;
-using System.Windows;
-using System.Windows.Controls;
 using Microsoft.Web.WebView2.Core;
-using Microsoft.Web.WebView2.Wpf;
 using Skiff.Core.Player;
+using DrawingRectangle = System.Drawing.Rectangle;
 
 namespace Skiff.Services;
 
@@ -22,52 +20,48 @@ public enum HotRestartPath
 }
 
 /// <summary>Outcome of one prototype hot restart.</summary>
-/// <param name="Succeeded">True when the new view is live and the old one was released.</param>
+/// <param name="Succeeded">True when the new controller is live and the old one was released.</param>
 /// <param name="Path">Resume mechanism used to reach the captured position.</param>
 /// <param name="Elapsed">Wall time from request to completed swap.</param>
 /// <param name="Detail">Human-readable readiness/restore numbers for the status bar and validation log.</param>
-/// <param name="View">The new active view on success; <c>null</c> on abort.</param>
-/// <param name="Monitor">The monitor attached to <paramref name="View"/> on success; <c>null</c> on abort.</param>
+/// <param name="Controller">The new controller on success; <c>null</c> on abort.</param>
+/// <param name="Monitor">The monitor attached to <paramref name="Controller"/> on success; <c>null</c> on abort.</param>
 public sealed record HotRestartResult(
     bool Succeeded,
     HotRestartPath Path,
     TimeSpan Elapsed,
     string Detail,
-    WebView2? View,
+    CoreWebView2Controller? Controller,
     MonitorScript? Monitor);
 
 /// <summary>
-/// M0-3 prototype of prewarm hot restart for the single tab.
+/// M0-3 prototype of prewarm hot restart, adapted to Task 8's per-tab raw
+/// <see cref="CoreWebView2Controller"/> hosting (the WPF control was dropped so
+/// the shell can expose the real controller to the lifecycle engine).
 ///
-/// Hosting choice: the prototype prewarms a second WPF <see cref="WebView2"/>
-/// control in the same container instead of a raw <see cref="CoreWebView2Controller"/>.
-/// That control still creates its controller from the one shared environment
-/// (<see cref="CoreWebView2Environment"/>), gives us an HWND-backed surface WPF can
-/// move/show/hide, and keeps Task 1's single-WPF-WebView2 wiring intact.
+/// Prewarm visibility: the replacement controller is created in the same
+/// browser-area HWND, <c>IsVisible = true</c> and sized to the tab area, but
+/// positioned far outside the parent window with a negative Bounds X. Windows
+/// clips child HWNDs to their parent, so the user never sees it, while the page
+/// is a normal, visible page that the site loads like a real tab (the hidden-page
+/// throttling that broke the first prototype does not apply to a visible window).
 ///
-/// Prewarm visibility (real-machine fix, 2026-12-11): a <see cref="Visibility.Hidden"/>
-/// WPF WebView2 never loads its page — the HwndHost-backed surface is not alive, so
-/// the page stayed at readyState 0 and every restart aborted. The prewarmed view is
-/// therefore kept <see cref="Visibility.Visible"/> and given the browser area's size,
-/// but parked far outside the main window's client area with a negative margin.
-/// Windows clips child HWNDs to their parent, so the user never sees it, while the
-/// page is a normal, visible page that Bilibili loads like a real tab. The swap
-/// moves the view into the browser area in the same synchronous step that hides the
-/// old view.
-///
-/// Flow (brief Step 5): capture the latest <see cref="PlayerState"/> from the active
-/// monitor → create the prewarmed view (visible to Chromium, offscreen to the user)
-/// → navigate to <c>Url + "?t=" + floor(currentTime)</c> → wait for readyState ≥ 3
-/// and |currentTime − target| ≤ 2s (30s cap) → if the site ignored <c>?t=</c>, seek
-/// with a page script and record which path was used → move the new view into place
-/// / hide the old one → restore playbackRate/volume/muted via script → dispose the
-/// old controller. Disposing the old controller is the point: leaked
-/// renderers/workers/JS heap/GPU resources die with it.
+/// Flow: capture the latest <see cref="PlayerState"/> from the active monitor →
+/// create the prewarmed controller → navigate to <c>Url + "?t=" + floor(currentTime)</c>
+/// → wait for readyState ≥ 3 and |currentTime − target| ≤ 2s (30s cap) → if the
+/// site ignored <c>?t=</c>, seek with a page script and record which path was
+/// used → make the new controller visible at the tab bounds and hide the old one
+/// → restore playbackRate/volume/muted via script → dispose the old monitor and
+/// controller. Disposing the old controller is the point: leaked renderers /
+/// workers / JS heap / GPU resources die with it.
 /// </summary>
 public sealed class HotRestartService
 {
     private const int ReadyStateHaveFutureData = 3;
     private const double ProgressToleranceSeconds = 2.0;
+
+    /// <summary>X position that parks the prewarmed window outside the parent's client area.</summary>
+    private const int OffscreenLeft = -20000;
 
     private static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(250);
@@ -89,19 +83,21 @@ public sealed class HotRestartService
     }
 
     /// <summary>
-    /// Runs one hot restart. Must be called on the UI thread: WebView2 controllers
-    /// and WPF controls are UI-thread affine, and the awaits deliberately keep the
-    /// UI SynchronizationContext.
+    /// Runs one hot restart on the active tab. Must be called on the UI thread:
+    /// WebView2 controllers are UI-thread affine, and the awaits deliberately keep
+    /// the UI SynchronizationContext. On success the caller must hand the returned
+    /// controller/monitor to <see cref="TabManager.AdoptController"/>; the old
+    /// controller is already closed.
     /// </summary>
     public async Task<HotRestartResult> RestartAsync(
-        WebView2 activeView,
+        CoreWebView2Controller activeController,
         MonitorScript activeMonitor,
-        Panel container,
+        BrowserSurface surface,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(activeView);
+        ArgumentNullException.ThrowIfNull(activeController);
         ArgumentNullException.ThrowIfNull(activeMonitor);
-        ArgumentNullException.ThrowIfNull(container);
+        ArgumentNullException.ThrowIfNull(surface);
 
         var stopwatch = Stopwatch.StartNew();
         var state = activeMonitor.LatestState;
@@ -115,100 +111,82 @@ public sealed class HotRestartService
             $"captured url={state.Url} currentTime={Format(state.CurrentTime)}s target={Format(targetTime)}s "
             + $"rate={Format(state.PlaybackRate)} volume={Format(state.Volume)} part={state.PartIndex}");
 
-        // Keep the prewarm view Visible: a hidden WPF WebView2 never loads its
-        // page (real-machine finding, 2026-12-11). Give it the browser area's
-        // size so the site sees a normal viewport, but park it outside the
-        // window's client area — Windows clips child HWNDs to the parent, so the
-        // user never sees it and the old page keeps rendering on top.
-        var prewarmWidth = container.ActualWidth > 0 ? container.ActualWidth : 960;
-        var prewarmHeight = container.ActualHeight > 0 ? container.ActualHeight : 540;
-        var prewarmView = new WebView2
-        {
-            Width = prewarmWidth,
-            Height = prewarmHeight,
-            HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(-20000, 0, 0, 0),
-        };
-        container.Children.Add(prewarmView);
+        var width = (int)Math.Round(Math.Max(1.0, surface.ActualWidth), MidpointRounding.AwayFromZero);
+        var height = (int)Math.Round(Math.Max(1.0, surface.ActualHeight), MidpointRounding.AwayFromZero);
+        var scale = surface.RasterizationScale;
 
-        // Force the arrange pass now: it gives the WPF control its HWND before
-        // WebView2 controller creation, and the controller then gets real bounds.
-        prewarmView.UpdateLayout();
-
-        var prewarmDisposed = false;
+        CoreWebView2Controller? prewarm = null;
         MonitorScript? prewarmMonitor = null;
+        var prewarmDisposed = false;
 
         try
         {
-            await prewarmView.EnsureCoreWebView2Async(_environment);
-            var core = prewarmView.CoreWebView2
-                ?? throw new InvalidOperationException("预热 WebView 未初始化 CoreWebView2。");
+            prewarm = await _environment.CreateCoreWebView2ControllerAsync(surface.BrowserHostHwnd);
+            prewarm.BoundsMode = CoreWebView2BoundsMode.UseRasterizationScale;
+            prewarm.RasterizationScale = scale;
+            PlaceController(prewarm, OffscreenLeft, width, height);
+            prewarm.IsVisible = true;
 
-            prewarmMonitor = new MonitorScript(core);
+            var prewarmCore = prewarm.CoreWebView2
+                ?? throw new InvalidOperationException("预热 WebView 未初始化 CoreWebView2。");
+            prewarmMonitor = new MonitorScript(prewarmCore);
             await prewarmMonitor.InstallAsync();
 
             var url = AppendTimeParameter(state.Url, (long)targetTime);
             Log($"prewarm navigate {url}");
-            core.Navigate(url);
+            prewarmCore.Navigate(url);
 
-            var readiness = await WaitForReadyAsync(core, prewarmMonitor, targetTime, stopwatch, cancellationToken);
+            var readiness = await WaitForReadyAsync(prewarmCore, prewarmMonitor, targetTime, stopwatch, cancellationToken);
             if (!readiness.Succeeded)
             {
-                DisposeMonitor(prewarmMonitor);
-                DisposeView(container, prewarmView);
+                DisposePrewarm(prewarm, prewarmMonitor);
                 prewarmDisposed = true;
                 return Fail(stopwatch, readiness.Detail);
             }
 
             Log($"ready via {readiness.Path}: {readiness.Detail}");
 
-            // Swap only after the new instance can play. The prewarmed view is
-            // already Visible but parked outside the window; move it into the
-            // browser area in the same synchronous step that hides the old view,
-            // so the user never sees the loading page or a blank frame.
-            activeView.Visibility = Visibility.Hidden;
-            prewarmView.Margin = new Thickness(0);
-            prewarmView.Width = double.NaN;
-            prewarmView.Height = double.NaN;
-            prewarmView.HorizontalAlignment = HorizontalAlignment.Stretch;
-            prewarmView.VerticalAlignment = VerticalAlignment.Stretch;
-            prewarmView.UpdateLayout();
+            // Swap only after the new instance can play: move the prewarmed
+            // controller into the visible tab area and hide the old one in the
+            // same synchronous step, so the user never sees the loading page.
+            activeController.IsVisible = false;
+            prewarm.BoundsMode = CoreWebView2BoundsMode.UseRasterizationScale;
+            prewarm.RasterizationScale = scale;
+            PlaceController(prewarm, 0, width, height);
+            prewarm.IsVisible = true;
 
-            var restoreDetail = await RestorePlaybackAsync(core, state);
+            var restoreDetail = await RestorePlaybackAsync(prewarmCore, state);
 
-            // Release the old controller last, after the new view is already on
+            // Release the old controller last, after the new one is already on
             // screen; a dispose failure is logged rather than blanking the tab.
             DisposeMonitor(activeMonitor);
             try
             {
-                DisposeView(container, activeView);
+                activeController.Close();
             }
             catch (Exception ex)
             {
-                Log($"old view dispose failed: {ex.GetType().Name}: {ex.Message}");
+                Log($"old controller close failed: {ex.GetType().Name}: {ex.Message}");
             }
 
             var detail = $"{readiness.Detail}; {restoreDetail}";
             Log($"completed in {Format(stopwatch.Elapsed.TotalSeconds)}s via {readiness.Path}: {detail}");
-            return new HotRestartResult(true, readiness.Path, stopwatch.Elapsed, detail, prewarmView, prewarmMonitor);
+            return new HotRestartResult(true, readiness.Path, stopwatch.Elapsed, detail, prewarm, prewarmMonitor);
         }
         catch (OperationCanceledException)
         {
-            DisposeMonitor(prewarmMonitor);
             if (!prewarmDisposed)
             {
-                DisposeView(container, prewarmView);
+                DisposePrewarm(prewarm, prewarmMonitor);
             }
 
             throw;
         }
         catch (Exception ex)
         {
-            DisposeMonitor(prewarmMonitor);
             if (!prewarmDisposed)
             {
-                DisposeView(container, prewarmView);
+                DisposePrewarm(prewarm, prewarmMonitor);
             }
 
             return Fail(stopwatch, $"预热失败：{ex.GetType().Name}: {ex.Message}");
@@ -228,6 +206,9 @@ public sealed class HotRestartService
         var separator = baseUrl.Contains('?') ? "&" : "?";
         return $"{baseUrl}{separator}t={seconds.ToString(CultureInfo.InvariantCulture)}{fragment}";
     }
+
+    private static void PlaceController(CoreWebView2Controller controller, int x, int width, int height) =>
+        controller.Bounds = new DrawingRectangle(x, 0, width, height);
 
     private async Task<ReadyOutcome> WaitForReadyAsync(
         CoreWebView2 core,
@@ -342,10 +323,22 @@ public sealed class HotRestartService
             """;
     }
 
-    private static void DisposeView(Panel container, WebView2 view)
+    private void DisposePrewarm(CoreWebView2Controller? prewarm, MonitorScript? monitor)
     {
-        container.Children.Remove(view);
-        view.Dispose();
+        DisposeMonitor(monitor);
+        if (prewarm is null)
+        {
+            return;
+        }
+
+        try
+        {
+            prewarm.Close();
+        }
+        catch (Exception ex)
+        {
+            Log($"prewarm close failed: {ex.GetType().Name}: {ex.Message}");
+        }
     }
 
     private void DisposeMonitor(MonitorScript? monitor)
@@ -362,7 +355,7 @@ public sealed class HotRestartService
         catch (Exception ex)
         {
             // Unsubscribing from a controller that is already gone is harmless;
-            // the view is disposed next anyway.
+            // the controller is closed next anyway.
             Log($"monitor dispose failed: {ex.GetType().Name}: {ex.Message}");
         }
     }
