@@ -60,6 +60,7 @@ public sealed class LifecycleEngine : IDisposable
 
     private readonly TabManager _tabs;
     private readonly Action<string> _log;
+    private readonly LifecycleTrace? _trace;
     private readonly TabSignalTracker _tracker = new();
     private readonly Dictionary<string, DiscardedSnapshot> _discarded = new(StringComparer.Ordinal);
     private readonly HashSet<string> _rebuilding = new(StringComparer.Ordinal);
@@ -79,11 +80,19 @@ public sealed class LifecycleEngine : IDisposable
         _log = log ?? (message => Debug.WriteLine(message));
         _settings = LoadSettings(out _settingsWriteTimeUtc);
         _lastActiveTabId = _tabs.ActiveTabId;
+        _trace = LifecycleTrace.OpenFromEnvironment();
         _tabs.TabsChanged += Tabs_TabsChanged;
         _log(
             $"[lifecycle] started: low={_settings.Lifecycle.LowAfter}, "
             + $"frozen={_settings.Lifecycle.FrozenAfter}, discard={_settings.Lifecycle.DiscardAfter}, "
             + $"audio={_settings.Lifecycle.AudioProtection}");
+        _trace?.WriteEvent(
+            "start",
+            "-",
+            "engine-start",
+            $"low={_settings.Lifecycle.LowAfter} frozen={_settings.Lifecycle.FrozenAfter} "
+            + $"discard={_settings.Lifecycle.DiscardAfter} audio={_settings.Lifecycle.AudioProtection} "
+            + $"active={_lastActiveTabId ?? "-"} tabs={_tabs.Count}");
     }
 
     /// <summary>
@@ -116,8 +125,14 @@ public sealed class LifecycleEngine : IDisposable
     /// <summary>Awaitable form of <see cref="Tick"/> for callers that want to sequence work.</summary>
     public async Task TickAsync()
     {
-        if (_disposed || _ticking)
+        if (_disposed)
         {
+            return;
+        }
+
+        if (_ticking)
+        {
+            _trace?.WriteEvent("tick-overlap", "-", "skip:overlap", string.Empty);
             return;
         }
 
@@ -129,6 +144,11 @@ public sealed class LifecycleEngine : IDisposable
             var now = DateTimeOffset.UtcNow;
             var systemMemoryPressure = IsSystemMemoryPressure();
             var activeTabId = _tabs.ActiveTabId;
+            _trace?.WriteEvent(
+                "tick-start",
+                activeTabId ?? "-",
+                "begin",
+                $"pressure={systemMemoryPressure} tabs={_tabs.Count}");
             foreach (var tab in _tabs.Tabs)
             {
                 if (_disposed)
@@ -160,6 +180,8 @@ public sealed class LifecycleEngine : IDisposable
 
         _disposed = true;
         _tabs.TabsChanged -= Tabs_TabsChanged;
+        _trace?.WriteEvent("stop", "-", "engine-stop", string.Empty);
+        _trace?.Dispose();
     }
 
     private async Task EvaluateTabAsync(
@@ -168,13 +190,14 @@ public sealed class LifecycleEngine : IDisposable
         DateTimeOffset now,
         bool systemMemoryPressure)
     {
+        var isActive = string.Equals(tab.TabId, activeTabId, StringComparison.Ordinal);
         if (IsPrewarmExempt?.Invoke(tab.TabId) == true)
         {
             // R6: a prewarm instance must survive untouched until the swap.
+            _trace?.WriteEvent("tick-skip", tab.TabId, "skip:prewarm", $"active={isActive}");
             return;
         }
 
-        var isActive = string.Equals(tab.TabId, activeTabId, StringComparison.Ordinal);
         var controller = _tabs.GetController(tab.TabId);
         var core = controller?.CoreWebView2;
 
@@ -182,7 +205,8 @@ public sealed class LifecycleEngine : IDisposable
         {
             // Rebuild retry path (activation normally starts it in the event
             // handler; this covers a rebuild that failed or a missed event).
-            await RebuildDiscardedAsync(tab.TabId);
+            var rebuildAction = await RebuildDiscardedAsync(tab.TabId);
+            _trace?.WriteEvent("tick-rebuild", tab.TabId, rebuildAction, "discarded-tab-active");
             return;
         }
 
@@ -208,21 +232,27 @@ public sealed class LifecycleEngine : IDisposable
             systemMemoryPressure,
             _settings.Lifecycle);
 
+        var signals = observation.Signals;
+        var current = observation.CurrentState;
+        var next = observation.NextState;
+
         if (isActive)
         {
             // The tracker has already reset the stored state and hidden clock;
             // make sure a formerly Low/Frozen controller is fully awake.
+            var activeAction = "skip:active";
             if (core is not null
                 && (core.IsSuspended || core.MemoryUsageTargetLevel != CoreWebView2MemoryUsageTargetLevel.Normal))
             {
                 RestoreActiveCore(tab.TabId, core);
+                activeAction = "resume:active";
             }
 
+            TraceTick(tab, signals, current, next, activeAction, controller, core, "active-tab");
             return;
         }
 
-        var current = observation.CurrentState;
-        if (observation.NextState == current)
+        if (next == current)
         {
             // The policy is idempotent (Math.Max(current, byTime) re-returns the
             // state a hidden tab already holds). Re-applying it would repeat COM
@@ -230,27 +260,61 @@ public sealed class LifecycleEngine : IDisposable
             // real transitions in the diagnostics ring. A failed earlier action
             // did not advance the stored state, so its retry still differs and
             // falls through here.
+            TraceTick(tab, signals, current, next, "skip:same-state", controller, core, string.Empty);
             return;
         }
 
-        switch (observation.NextState)
+        string action;
+        switch (next)
         {
             case TabLifecycleState.Low when core is not null:
-                ApplyLow(tab.TabId, core, current, observation.Signals);
+                action = ApplyLow(tab.TabId, core, current, signals);
                 break;
             case TabLifecycleState.Frozen when core is not null && controller is not null:
-                await ApplyFrozenAsync(tab.TabId, controller, core, current, observation.Signals);
+                action = await ApplyFrozenAsync(tab.TabId, controller, core, current, signals);
                 break;
             case TabLifecycleState.Discarded when core is not null:
-                await ApplyDiscardedAsync(tab, core, current, observation.Signals);
+                action = await ApplyDiscardedAsync(tab, core, current, signals);
                 break;
             default:
-                // Active/Discarded without a controller needs no WebView2 action.
+                action = core is null ? "skip:no-core" : "skip:no-action";
                 break;
         }
+
+        TraceTick(tab, signals, current, next, action, controller, core, string.Empty);
     }
 
-    private void ApplyLow(string tabId, CoreWebView2 core, TabLifecycleState from, TabSignals signals)
+    /// <summary>Writes one tick row to the env-gated trace (no-op when disabled).</summary>
+    private void TraceTick(
+        TabRecord tab,
+        TabSignals signals,
+        TabLifecycleState current,
+        TabLifecycleState next,
+        string action,
+        CoreWebView2Controller? controller,
+        CoreWebView2? core,
+        string detail)
+    {
+        _trace?.WriteTick(
+            tab.TabId,
+            signals.IsActive,
+            signals.IsAudible,
+            signals.IsPinned,
+            signals.HasFormInput,
+            signals.IsCapturing,
+            signals.IsWhitelisted,
+            signals.HiddenFor,
+            signals.SinceAudioStopped,
+            current,
+            next,
+            action,
+            core is not null,
+            core?.IsSuspended ?? false,
+            controller?.IsVisible ?? false,
+            detail);
+    }
+
+    private string ApplyLow(string tabId, CoreWebView2 core, TabLifecycleState from, TabSignals signals)
     {
         try
         {
@@ -259,14 +323,15 @@ public sealed class LifecycleEngine : IDisposable
         catch (Exception ex)
         {
             _log($"[lifecycle] tab {tabId} low-memory action failed: {ex.GetType().Name}: {ex.Message}");
-            return;
+            return "low:failed";
         }
 
         _tracker.SetState(tabId, TabLifecycleState.Low);
         Record(tabId, from, TabLifecycleState.Low, $"hidden {signals.HiddenFor}");
+        return "low:set";
     }
 
-    private async Task ApplyFrozenAsync(
+    private async Task<string> ApplyFrozenAsync(
         string tabId,
         CoreWebView2Controller controller,
         CoreWebView2 core,
@@ -277,7 +342,7 @@ public sealed class LifecycleEngine : IDisposable
         {
             // TrySuspendAsync throws when the controller is visible; a hidden tab
             // should never be visible, so treat this as a transient no-op.
-            return;
+            return "frozen:skip-visible";
         }
 
         bool suspended;
@@ -288,19 +353,19 @@ public sealed class LifecycleEngine : IDisposable
         catch (Exception ex)
         {
             _log($"[lifecycle] tab {tabId} suspend failed: {ex.GetType().Name}: {ex.Message}");
-            return;
+            return "frozen:failed";
         }
 
         if (!suspended)
         {
             _log($"[lifecycle] tab {tabId} suspend was refused (best effort)");
-            return;
+            return "frozen:refused";
         }
 
         if (_tabs.GetController(tabId) is null)
         {
             // The tab was closed while the suspend was in flight.
-            return;
+            return "frozen:tab-closed";
         }
 
         if (string.Equals(_tabs.ActiveTabId, tabId, StringComparison.Ordinal))
@@ -310,15 +375,21 @@ public sealed class LifecycleEngine : IDisposable
             // activation event handler already recorded Frozen/Low->Active; do
             // not append a duplicate transition here.
             RestoreActiveCore(tabId, core);
-            _tracker.ResetForActivation(tabId);
-            return;
+            var previous = _tracker.ResetForActivation(tabId);
+            _trace?.WriteEvent(
+                "reset-activation",
+                tabId,
+                "reset",
+                $"previous={previous} reason=suspend-activation-race");
+            return "frozen:resumed-activation";
         }
 
         _tracker.SetState(tabId, TabLifecycleState.Frozen);
         Record(tabId, from, TabLifecycleState.Frozen, $"hidden {signals.HiddenFor}, suspend accepted");
+        return "frozen:suspended";
     }
 
-    private async Task ApplyDiscardedAsync(
+    private async Task<string> ApplyDiscardedAsync(
         TabRecord tab,
         CoreWebView2 core,
         TabLifecycleState from,
@@ -349,16 +420,24 @@ public sealed class LifecycleEngine : IDisposable
         }
 
         var scrollY = await CaptureScrollYAsync(core);
-        if (_disposed
-            || string.Equals(_tabs.ActiveTabId, tab.TabId, StringComparison.Ordinal)
-            || _tabs.GetController(tab.TabId) is null)
+        if (_disposed)
         {
-            return;
+            return "discard:aborted-engine-disposed";
+        }
+
+        if (string.Equals(_tabs.ActiveTabId, tab.TabId, StringComparison.Ordinal))
+        {
+            return "discard:aborted-active";
+        }
+
+        if (_tabs.GetController(tab.TabId) is null)
+        {
+            return "discard:aborted-closed";
         }
 
         if (!_tabs.DiscardTab(tab.TabId))
         {
-            return;
+            return "discard:refused";
         }
 
         _discarded[tab.TabId] = new DiscardedSnapshot(url, scrollY);
@@ -368,6 +447,7 @@ public sealed class LifecycleEngine : IDisposable
             from,
             TabLifecycleState.Discarded,
             $"hidden {signals.HiddenFor}, scrollY={scrollY}");
+        return $"discard:scrollY={scrollY}";
     }
 
     private async Task<int> CaptureScrollYAsync(CoreWebView2 core)
@@ -410,11 +490,16 @@ public sealed class LifecycleEngine : IDisposable
         return 0;
     }
 
-    private async Task RebuildDiscardedAsync(string tabId)
+    private async Task<string> RebuildDiscardedAsync(string tabId)
     {
-        if (!_discarded.TryGetValue(tabId, out var snapshot) || !_rebuilding.Add(tabId))
+        if (!_discarded.TryGetValue(tabId, out var snapshot))
         {
-            return;
+            return "rebuild:no-snapshot";
+        }
+
+        if (!_rebuilding.Add(tabId))
+        {
+            return "rebuild:busy";
         }
 
         var from = TabLifecycleState.Discarded;
@@ -424,20 +509,42 @@ public sealed class LifecycleEngine : IDisposable
             if (!await _tabs.RebuildTabAsync(tabId, snapshot.ScrollY))
             {
                 _log($"[lifecycle] tab {tabId} rebuild failed; the next tick will retry");
-                return;
+                _trace?.WriteEvent(
+                    "rebuild",
+                    tabId,
+                    "rebuild:retry",
+                    $"scrollY={snapshot.ScrollY} previous={from}");
+                return "rebuild:retry";
             }
 
             _discarded.Remove(tabId);
-            _tracker.ResetForActivation(tabId);
+            var previous = _tracker.ResetForActivation(tabId);
+            _trace?.WriteEvent(
+                "reset-activation",
+                tabId,
+                "reset",
+                $"previous={previous} reason=rebuild");
+            _trace?.WriteEvent(
+                "rebuild",
+                tabId,
+                "rebuild:ok",
+                $"scrollY={snapshot.ScrollY} previous={from}");
             Record(
                 tabId,
                 from,
                 TabLifecycleState.Active,
                 $"rebuilt after discard (scrollY={snapshot.ScrollY})");
+            return "rebuild:ok";
         }
         catch (Exception ex)
         {
             _log($"[lifecycle] tab {tabId} rebuild failed: {ex.GetType().Name}: {ex.Message}");
+            _trace?.WriteEvent(
+                "rebuild",
+                tabId,
+                "rebuild:failed",
+                $"{ex.GetType().Name}: {ex.Message}");
+            return "rebuild:failed";
         }
         finally
         {
@@ -452,15 +559,29 @@ public sealed class LifecycleEngine : IDisposable
             return;
         }
 
+        var previousActiveTabId = _lastActiveTabId;
         var activeTabId = _tabs.ActiveTabId;
-        if (string.Equals(activeTabId, _lastActiveTabId, StringComparison.Ordinal))
+        var changed = !string.Equals(activeTabId, previousActiveTabId, StringComparison.Ordinal);
+        _trace?.WriteEvent(
+            "tabs-changed",
+            activeTabId ?? "-",
+            changed ? "active-changed" : "active-same",
+            $"previousActive={previousActiveTabId ?? "-"} tabs={_tabs.Count}");
+
+        if (!changed)
         {
             return;
         }
 
         _lastActiveTabId = activeTabId;
-        if (activeTabId is null || IsPrewarmExempt?.Invoke(activeTabId) == true)
+        if (activeTabId is null)
         {
+            return;
+        }
+
+        if (IsPrewarmExempt?.Invoke(activeTabId) == true)
+        {
+            _trace?.WriteEvent("activation", activeTabId, "skip:prewarm", string.Empty);
             return;
         }
 
@@ -468,14 +589,25 @@ public sealed class LifecycleEngine : IDisposable
         {
             // Keep the Discarded state until the rebuild succeeds so a failed
             // rebuild is retried by the next tick instead of looking Active.
+            _trace?.WriteEvent("activation", activeTabId, "discarded-rebuild", string.Empty);
             _ = RebuildDiscardedAsync(activeTabId);
             return;
         }
 
         var previous = _tracker.ResetForActivation(activeTabId);
+        _trace?.WriteEvent(
+            "reset-activation",
+            activeTabId,
+            "reset",
+            $"previous={previous} reason=activation-event");
         var core = _tabs.GetCore(activeTabId);
         if (core is not null)
         {
+            _trace?.WriteEvent(
+                "activation",
+                activeTabId,
+                "resume",
+                $"previous={previous} suspended={core.IsSuspended}");
             RestoreActiveCore(activeTabId, core);
         }
 
@@ -513,6 +645,7 @@ public sealed class LifecycleEngine : IDisposable
             if (!live.Contains(tabId))
             {
                 _tracker.Remove(tabId);
+                _trace?.WriteEvent("prune", tabId, "tracker-removed", string.Empty);
             }
         }
 
@@ -521,6 +654,7 @@ public sealed class LifecycleEngine : IDisposable
             if (!live.Contains(tabId))
             {
                 _discarded.Remove(tabId);
+                _trace?.WriteEvent("prune", tabId, "discarded-snapshot-removed", string.Empty);
             }
         }
 
@@ -561,6 +695,12 @@ public sealed class LifecycleEngine : IDisposable
             $"[lifecycle] settings reloaded: low={_settings.Lifecycle.LowAfter}, "
             + $"frozen={_settings.Lifecycle.FrozenAfter}, discard={_settings.Lifecycle.DiscardAfter}, "
             + $"audio={_settings.Lifecycle.AudioProtection}");
+        _trace?.WriteEvent(
+            "settings-reload",
+            "-",
+            "reloaded",
+            $"low={_settings.Lifecycle.LowAfter} frozen={_settings.Lifecycle.FrozenAfter} "
+            + $"discard={_settings.Lifecycle.DiscardAfter} audio={_settings.Lifecycle.AudioProtection}");
     }
 
     private static SkiffSettings LoadSettings(out DateTime writeTimeUtc)
