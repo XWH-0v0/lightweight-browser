@@ -1,8 +1,9 @@
-// Skiff page monitor v1 (M0-3 / M1 lifecycle).
+// Skiff page monitor v2 (M0-3 / M1 lifecycle / M1 diagnostics).
 // Injected once per document by CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync
 // (see src/Skiff/Services/MonitorScript.cs).
 //
-// Contract, once per second:
+// Contract, once per second. The v0/v1 messages below are unchanged; v2 only
+// adds the longtask signal:
 //   - player (only while the page has a "main" video):
 //       { type: "player", url, currentTime, playbackRate, volume, muted, fullscreen,
 //         partIndex, qualityLabel, readyState, bufferedEnd }
@@ -17,6 +18,12 @@
 //       { type: "capture", active: bool }
 //     true while a MediaStream obtained through navigator.mediaDevices.getUserMedia
 //     still has a live track.
+//   - longtask (v2, once per 10s window, and only when at least one long task
+//     was observed in that window):
+//       { type: "longtask", count: int, totalMs: double }
+//     PerformanceObserver("longtask") entries (>50ms main-thread blocks) are
+//     counted and their durations summed; the accumulated window is posted and
+//     reset on the tenth tick of the existing 1s interval.
 //
 // Main-video selection (second-review revision): a known main-player selector wins;
 // otherwise the video with the largest rendered area wins, with small rendered
@@ -316,6 +323,55 @@
             // getUserMedia may be missing (insecure origin) or non-writable.
         }
 
+        // ---- longtask signal (v2) ----------------------------------------
+        // Long tasks are main-thread blocks longer than 50ms: the closest page
+        // signal to "the UI felt stuck". Entries accumulate here and are posted
+        // once per 10s window; a quiet window posts nothing.
+        const LONG_TASK_REPORT_TICKS = 10;
+        let longTaskCount = 0;
+        let longTaskTotalMs = 0;
+        let longTaskTicks = 0;
+
+        try {
+            if (typeof PerformanceObserver === 'function') {
+                const longTaskObserver = new PerformanceObserver(function (list) {
+                    try {
+                        const entries = list.getEntries();
+                        for (let i = 0; i < entries.length; i++) {
+                            const duration = entries[i].duration;
+                            if (typeof duration === 'number' && isFinite(duration) && duration > 0) {
+                                longTaskCount++;
+                                longTaskTotalMs += duration;
+                            }
+                        }
+                    } catch (e) {
+                        // A malformed entry must not break the probe.
+                    }
+                });
+                longTaskObserver.observe({ entryTypes: ['longtask'] });
+            }
+        } catch (e) {
+            // "longtask" is unsupported in some engines; the report stays empty.
+        }
+
+        function reportLongTasks() {
+            longTaskTicks++;
+            if (longTaskTicks < LONG_TASK_REPORT_TICKS) {
+                return;
+            }
+
+            longTaskTicks = 0;
+            if (longTaskCount === 0) {
+                return;
+            }
+
+            const count = longTaskCount;
+            const totalMs = longTaskTotalMs;
+            longTaskCount = 0;
+            longTaskTotalMs = 0;
+            postMessage({ type: 'longtask', count: count, totalMs: totalMs });
+        }
+
         function reportSignals() {
             refreshFormSignal();
             refreshCaptureSignal();
@@ -352,6 +408,7 @@
         function tick() {
             reportPlayer();
             reportSignals();
+            reportLongTasks();
         }
 
         tick();

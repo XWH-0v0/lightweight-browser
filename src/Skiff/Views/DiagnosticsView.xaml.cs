@@ -1,0 +1,218 @@
+using System.Collections.ObjectModel;
+using System.Globalization;
+using System.IO;
+using System.Windows;
+using System.Windows.Threading;
+using Microsoft.Win32;
+using Skiff.Core;
+using Skiff.Core.Diagnostics;
+using Skiff.Services;
+
+namespace Skiff.Views;
+
+/// <summary>
+/// Read-only diagnostics surface for one shell window: a per-tab memory
+/// timeline, the restart/lifecycle/longtask event log, and the CSV export used
+/// by the acceptance measurements. The view only renders the bounded
+/// <see cref="DiagnosticsLog"/> buffer plus the lifecycle/restart history
+/// providers handed in by <see cref="Skiff.MainWindow"/>; nothing is persisted.
+/// </summary>
+public partial class DiagnosticsView : Window
+{
+    private const string LongTaskKind = "LongTask";
+    private const int TimelineLimit = 100;
+    private const int LongTaskEventLimit = 100;
+
+    // Transitions are engine-capped at 200, longtask events at 100 and restart
+    // history at 3, so 400 keeps every section visible instead of letting a
+    // global cutoff silently drop the oldest section.
+    private const int EventLogLineLimit = 400;
+
+    private readonly DiagnosticsLog _log;
+    private readonly Func<IReadOnlyList<LifecycleTransition>> _transitions;
+    private readonly Func<IReadOnlyList<string>> _restartHistory;
+    private readonly ObservableCollection<DiagMemoryRow> _memoryRows = [];
+    private readonly DispatcherTimer _refreshTimer;
+
+    public DiagnosticsView(
+        DiagnosticsLog log,
+        Func<IReadOnlyList<LifecycleTransition>> transitions,
+        Func<IReadOnlyList<string>> restartHistory)
+    {
+        ArgumentNullException.ThrowIfNull(log);
+        ArgumentNullException.ThrowIfNull(transitions);
+        ArgumentNullException.ThrowIfNull(restartHistory);
+
+        InitializeComponent();
+        _log = log;
+        _transitions = transitions;
+        _restartHistory = restartHistory;
+        MemoryList.ItemsSource = _memoryRows;
+
+        // The buffer only changes on the 10s tick, but restart/lifecycle events
+        // can land in between; poll them cheaply and refresh immediately on a
+        // diagnostics append.
+        _refreshTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        _refreshTimer.Tick += RefreshTimer_Tick;
+        _log.Changed += Log_Changed;
+        Closed += DiagnosticsView_Closed;
+        _refreshTimer.Start();
+        Refresh();
+    }
+
+    private void RefreshTimer_Tick(object? sender, EventArgs e) => RefreshEventLog();
+
+    private void Log_Changed()
+    {
+        if (Dispatcher.CheckAccess())
+        {
+            RefreshMemoryTimeline();
+        }
+        else
+        {
+            Dispatcher.BeginInvoke(new Action(RefreshMemoryTimeline));
+        }
+    }
+
+    private void DiagnosticsView_Closed(object? sender, EventArgs e)
+    {
+        _refreshTimer.Stop();
+        _log.Changed -= Log_Changed;
+    }
+
+    private void Refresh()
+    {
+        RefreshMemoryTimeline();
+        RefreshEventLog();
+    }
+
+    /// <summary>
+    /// Groups the buffered process rows by (sample instant, tab) and sums their
+    /// private bytes: the minimal "per-tab memory timeline" table. Newest first.
+    /// Longtask rows carry bytes 0 and are shown in the event log instead.
+    /// </summary>
+    private void RefreshMemoryTimeline()
+    {
+        _memoryRows.Clear();
+
+        var rows = _log.Snapshot()
+            .Where(row => !string.Equals(row.Kind, LongTaskKind, StringComparison.Ordinal))
+            .GroupBy(row => (row.At, row.TabId))
+            .OrderByDescending(group => group.Key.At)
+            .Take(TimelineLimit);
+
+        foreach (var group in rows)
+        {
+            _memoryRows.Add(new DiagMemoryRow(
+                Stamp(group.Key.At),
+                group.Key.TabId,
+                group.Count(),
+                string.Join("/", group.Select(row => row.Kind).Distinct(StringComparer.Ordinal)),
+                FormatMegabytes(group.Sum(row => row.PrivateBytes))));
+        }
+    }
+
+    private void RefreshEventLog()
+    {
+        var lines = new List<string> { "== 重启历史 ==" };
+        var restarts = _restartHistory();
+        if (restarts.Count == 0)
+        {
+            lines.Add("(无)");
+        }
+        else
+        {
+            lines.AddRange(restarts);
+        }
+
+        lines.Add(string.Empty);
+        lines.Add("== 生命周期事件 ==");
+        var transitions = _transitions();
+        if (transitions.Count == 0)
+        {
+            lines.Add("(无)");
+        }
+        else
+        {
+            lines.AddRange(transitions.Select(transition =>
+                $"[{Stamp(transition.At)}] tab {transition.TabId}: "
+                + $"{transition.From}->{transition.To} ({transition.Reason})"));
+        }
+
+        lines.Add(string.Empty);
+        lines.Add("== 长任务 (longtask) ==");
+        var longTasks = _log.Snapshot()
+            .Where(row => string.Equals(row.Kind, LongTaskKind, StringComparison.Ordinal))
+            .TakeLast(LongTaskEventLimit)
+            .ToArray();
+        if (longTasks.Length == 0)
+        {
+            lines.Add("(无)");
+        }
+        else
+        {
+            lines.AddRange(longTasks.Select(row => $"[{Stamp(row.At)}] tab {row.TabId}: {row.Event}"));
+        }
+
+        var text = string.Join(Environment.NewLine, lines.TakeLast(EventLogLineLimit));
+        if (!string.Equals(EventLog.Text, text, StringComparison.Ordinal))
+        {
+            EventLog.Text = text;
+        }
+    }
+
+    private void ExportButton_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new SaveFileDialog
+        {
+            Title = "导出诊断 CSV",
+            FileName = SkiffPaths.DiagnosticsPath,
+            DefaultExt = ".csv",
+            AddExtension = true,
+            OverwritePrompt = true,
+            Filter = "CSV 文件 (*.csv)|*.csv|所有文件 (*.*)|*.*",
+        };
+
+        if (dialog.ShowDialog(this) != true)
+        {
+            return;
+        }
+
+        try
+        {
+            var directory = Path.GetDirectoryName(dialog.FileName);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            File.WriteAllText(dialog.FileName, CsvExporter.Export(_log.Snapshot()));
+            ExportStatus.Text =
+                $"[{DateTime.Now:HH:mm:ss}] 已导出 {_log.Count} 行到 {dialog.FileName}";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ExportStatus.Text = $"导出失败：{ex.Message}";
+            MessageBox.Show(
+                this,
+                $"导出失败：{ex.Message}",
+                "轻舟 Skiff",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+        }
+    }
+
+    private static string Stamp(DateTimeOffset at) =>
+        at.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+
+    private static string FormatMegabytes(long bytes) =>
+        (bytes / (1024.0 * 1024.0)).ToString("F1", CultureInfo.InvariantCulture) + " MB";
+}
+
+/// <summary>One timeline row: one sampling instant aggregated per tab.</summary>
+public sealed record DiagMemoryRow(
+    string At,
+    string TabId,
+    int Processes,
+    string Kinds,
+    string Total);

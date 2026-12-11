@@ -34,4 +34,11 @@ public static class SkiffPaths
     /// outside the WebView2-owned UDF like the session and bookmark files.
     /// </summary>
     public static string SettingsPath { get; } = Path.Combine(SkiffRoot, "settings.json");
+
+    /// <summary>
+    /// Default target for the diagnostics CSV export. The diagnostics view opens
+    /// its save dialog on this path, so pressing Save without browsing writes
+    /// here instead of scattering measurement files.
+    /// </summary>
+    public static string DiagnosticsPath { get; } = Path.Combine(SkiffRoot, "diagnostics.csv");
 }

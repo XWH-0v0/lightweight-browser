@@ -84,6 +84,13 @@
                             Margin="8,0,0,0"
                             IsEnabled="False"
                             Click="HotRestartButton_Click" />
+                    <Button x:Name="DiagnosticsButton"
+                            DockPanel.Dock="Right"
+                            Content="诊断"
+                            Padding="12,4"
+                            Margin="8,0,0,0"
+                            ToolTip="打开诊断时间线 / 导出 CSV"
+                            Click="DiagnosticsButton_Click" />
                     <Button x:Name="BookmarkButton"
                             DockPanel.Dock="Right"
                             Content="☆"

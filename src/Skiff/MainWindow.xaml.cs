@@ -11,9 +11,11 @@ using System.Windows.Threading;
 using Microsoft.Web.WebView2.Core;
 using Skiff.Core;
 using Skiff.Core.Bookmarks;
+using Skiff.Core.Diagnostics;
 using Skiff.Core.Memory;
 using Skiff.Core.Session;
 using Skiff.Services;
+using Skiff.Views;
 
 namespace Skiff;
 
@@ -34,6 +36,17 @@ public partial class MainWindow : Window
     /// <summary>How many completed restart outcomes stay on the persistent line.</summary>
     private const int RestartHistoryLimit = 3;
 
+    /// <summary>
+    /// Tab id written for sampled processes the frame map attributes to no tab
+    /// (browser/GPU/utility, and renderer processes without an active frame).
+    /// Shared pids keep their first owning tab id and carry
+    /// <c>shared=&lt;tab|tab&gt;</c> in the row's Event column.
+    /// </summary>
+    private const string EnvironmentTabId = "environment";
+
+    /// <summary>Diagnostics event kind of a page longtask window row.</summary>
+    private const string LongTaskKind = "LongTask";
+
     private const int VkControl = 0x11;
     private const int VkMenu = 0x12;
     private const int VkLeft = 0x25;
@@ -46,6 +59,7 @@ public partial class MainWindow : Window
 
     private readonly TabMemoryAggregator _memoryAggregator = new();
     private readonly List<string> _restartHistory = new();
+    private readonly DiagnosticsLog _diagnostics = new();
     private readonly ObservableCollection<TabItemViewModel> _tabItems = [];
     private readonly ObservableCollection<BookmarkItemViewModel> _bookmarkItems = [];
     private readonly List<Bookmark> _bookmarks = [];
@@ -58,6 +72,7 @@ public partial class MainWindow : Window
     private TabManager? _tabs;
     private LifecycleEngine? _lifecycle;
     private HotRestartService? _hotRestart;
+    private DiagnosticsView? _diagnosticsWindow;
     private bool _restarting;
     private string? _renderedActiveTabId;
     private bool _closing;
@@ -798,6 +813,33 @@ public partial class MainWindow : Window
 
     private void OnLifecycleLog(string message) => Debug.WriteLine(message);
 
+    // ---- diagnostics (M1 Task 10) ---------------------------------------
+
+    /// <summary>
+    /// Opens (or re-activates) the diagnostics window. It renders the bounded
+    /// buffer this window fills on the 10s tick plus the live lifecycle/restart
+    /// history; the export button writes the buffer as CSV.
+    /// </summary>
+    private void DiagnosticsButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_diagnosticsWindow is { IsLoaded: true })
+        {
+            _diagnosticsWindow.Activate();
+            return;
+        }
+
+        var view = new DiagnosticsView(
+            _diagnostics,
+            () => _lifecycle?.RecentTransitions ?? Array.Empty<LifecycleTransition>(),
+            () => _restartHistory.ToArray())
+        {
+            Owner = this,
+        };
+        view.Closed += (_, _) => _diagnosticsWindow = null;
+        _diagnosticsWindow = view;
+        view.Show();
+    }
+
     // ---- memory HUD (unchanged from M0: active-tab attribution) --------
 
     /// <summary>
@@ -818,20 +860,23 @@ public partial class MainWindow : Window
     private async void MemoryTimer_Tick(object? sender, EventArgs e) => await SampleAndTickAsync();
 
     /// <summary>
-    /// One 10s pass shared by both M1 loops: sample the process memory HUD,
-    /// then let the lifecycle engine observe every tab.
+    /// One 10s pass shared by both M1 loops: sample the process memory HUD and
+    /// append the diagnostics rows it produced, then let the lifecycle engine
+    /// observe every tab. Diagnostics are appended before the lifecycle pass so
+    /// a window reported by a tab that gets discarded this tick is not lost.
     /// </summary>
     private async Task SampleAndTickAsync()
     {
-        await SampleMemoryAsync();
+        var samples = await SampleMemoryAsync();
+        AppendDiagnosticsRows(DateTimeOffset.Now, samples);
         _lifecycle?.Tick();
     }
 
-    private async Task SampleMemoryAsync()
+    private async Task<IReadOnlyList<ProcessSample>> SampleMemoryAsync()
     {
         if (_processAccounting is null || _samplingMemory)
         {
-            return;
+            return Array.Empty<ProcessSample>();
         }
 
         _samplingMemory = true;
@@ -868,16 +913,86 @@ public partial class MainWindow : Window
                 + $"GPU {FormatMegabytes(gpuBytes)}，utility {FormatMegabytes(utilityBytes)}，browser {FormatMegabytes(browserBytes)}）";
             MemoryStatus.Text = summary;
             Debug.WriteLine($"[mem {DateTime.Now:HH:mm:ss}] {summary}");
+            return samples;
         }
         catch (Exception ex)
         {
             MemoryStatus.Text = $"内存采样失败：{ex.Message}";
             Debug.WriteLine($"[mem {DateTime.Now:HH:mm:ss}] sampling failed: {ex}");
+            return Array.Empty<ProcessSample>();
         }
         finally
         {
             _samplingMemory = false;
         }
+    }
+
+    /// <summary>
+    /// Turns one sample pass into diagnostics rows: one per sampled process
+    /// (attributed through the current frame map; a pid owned by several tabs
+    /// keeps the first owner and notes the overlap in Event), plus one
+    /// <c>LongTask</c> row for each tab whose monitor reported a non-empty
+    /// longtask window since the previous tick. The buffer is bounded by
+    /// <see cref="DiagnosticsLog.Capacity"/>.
+    /// </summary>
+    /// <remarks>
+    /// M0 attribution limitation (inherited from <see cref="ProcessAccounting"/>,
+    /// Task 8): the frame map currently maps every renderer to the single
+    /// <c>main</c> tab, so multi-tab rows cannot be split per real tab yet. This
+    /// method already consumes the map correctly, so a future per-tab frame map
+    /// needs no change here.
+    /// </remarks>
+    private void AppendDiagnosticsRows(DateTimeOffset at, IReadOnlyList<ProcessSample> samples)
+    {
+        var rows = new List<DiagRow>(samples.Count + 4);
+        var frameMap = _processAccounting?.FrameMap ?? new Dictionary<string, IReadOnlyList<int>>();
+
+        foreach (var sample in samples)
+        {
+            var owners = new List<string>();
+            foreach (var (tabId, pids) in frameMap)
+            {
+                foreach (var pid in pids)
+                {
+                    if (pid == sample.Pid)
+                    {
+                        owners.Add(tabId);
+                        break;
+                    }
+                }
+            }
+
+            var tab = owners.Count > 0 ? owners[0] : EnvironmentTabId;
+            var detail = owners.Count > 1
+                ? "shared=" + string.Join("|", owners)
+                : string.Empty;
+            rows.Add(new DiagRow(at, tab, sample.Pid, sample.Kind.ToString(), sample.PrivateBytes, detail));
+        }
+
+        if (_tabs is not null)
+        {
+            foreach (var tab in _tabs.Tabs)
+            {
+                var monitor = _tabs.GetMonitor(tab.TabId);
+                if (monitor is null
+                    || !monitor.TryTakeLongTask(out var count, out var totalMs)
+                    || count <= 0)
+                {
+                    continue;
+                }
+
+                var pid = frameMap.TryGetValue(tab.TabId, out var pids) && pids.Count > 0 ? pids[0] : 0;
+                rows.Add(new DiagRow(
+                    at,
+                    tab.TabId,
+                    pid,
+                    LongTaskKind,
+                    0,
+                    $"count={count},totalMs={totalMs.ToString("F1", CultureInfo.InvariantCulture)}"));
+            }
+        }
+
+        _diagnostics.Append(rows);
     }
 
     private static string FormatMegabytes(long bytes) =>

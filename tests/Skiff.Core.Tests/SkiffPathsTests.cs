@@ -40,6 +40,16 @@ public class SkiffPathsTests
     }
 
     [Fact]
+    public void DiagnosticsPath_Is_LocalAppData_Skiff_Diagnostics_Csv()
+    {
+        var expected = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Skiff",
+            "diagnostics.csv");
+        Assert.Equal(expected, SkiffPaths.DiagnosticsPath);
+    }
+
+    [Fact]
     public void SessionAndBookmark_Files_Live_Next_To_But_Outside_The_Udf()
     {
         var skiffRoot = Path.Combine(

@@ -12,8 +12,9 @@ namespace Skiff.Services;
 /// turns the resulting WebMessages into the latest <see cref="PlayerState"/>
 /// plus the readiness numbers the hot-restart prototype waits on, and into the
 /// lifecycle-exemption signals <see cref="HasFormInput"/> /
-/// <see cref="IsCapturing"/>. Unknown message types (e.g. a future longtask
-/// probe) are tolerated and ignored.
+/// <see cref="IsCapturing"/>. v2 also caches the aggregated longtask window that
+/// <see cref="TryTakeLongTask"/> hands to the diagnostics feed. Unknown message
+/// types are tolerated and ignored.
 /// </summary>
 public sealed class MonitorScript : IDisposable
 {
@@ -24,6 +25,9 @@ public sealed class MonitorScript : IDisposable
 
     private readonly CoreWebView2 _core;
     private bool _installed;
+    private bool _hasLongTask;
+    private int _longTaskCount;
+    private double _longTaskTotalMs;
 
     public MonitorScript(CoreWebView2 core)
     {
@@ -63,6 +67,29 @@ public sealed class MonitorScript : IDisposable
     public bool IsCapturing { get; private set; }
 
     /// <summary>
+    /// Consumes the aggregated longtask window the current document reported
+    /// (monitor.js <c>{ "type": "longtask", count, totalMs }</c>) since the last
+    /// call. Returns <c>false</c> while no unreported window is pending. Cleared
+    /// on navigation so a window cannot leak into the next page.
+    /// </summary>
+    public bool TryTakeLongTask(out int count, out double totalMs)
+    {
+        if (!_hasLongTask)
+        {
+            count = 0;
+            totalMs = 0;
+            return false;
+        }
+
+        count = _longTaskCount;
+        totalMs = _longTaskTotalMs;
+        _hasLongTask = false;
+        _longTaskCount = 0;
+        _longTaskTotalMs = 0;
+        return true;
+    }
+
+    /// <summary>
     /// Registers the document-created script and starts listening for messages.
     /// Must be called on the UI thread that owns the controller.
     /// </summary>
@@ -100,6 +127,9 @@ public sealed class MonitorScript : IDisposable
         LatestBufferedEnd = 0;
         HasFormInput = false;
         IsCapturing = false;
+        _hasLongTask = false;
+        _longTaskCount = 0;
+        _longTaskTotalMs = 0;
     }
 
     private void Core_WebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
@@ -131,6 +161,13 @@ public sealed class MonitorScript : IDisposable
                     break;
                 case "capture":
                     IsCapturing = ReadBoolean(root, "active");
+                    break;
+                case "longtask":
+                    // A hostile page must not produce negative counters; a
+                    // non-finite totalMs is already rejected by ReadDouble.
+                    _longTaskCount = Math.Max(0, ReadInt32(root, "count"));
+                    _longTaskTotalMs = Math.Max(0d, ReadDouble(root, "totalMs"));
+                    _hasLongTask = true;
                     break;
                 default:
                     // Unknown/future message types are tolerated and ignored.
