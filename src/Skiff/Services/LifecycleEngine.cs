@@ -52,6 +52,12 @@ public sealed class LifecycleEngine : IDisposable
     /// <summary>System available physical memory below this fraction is pressure.</summary>
     private const double MemoryPressureFraction = 0.15;
 
+    /// <summary>
+    /// Upper bound for the pre-discard scroll capture. A suspended or wedged
+    /// renderer must never stall the 10s tick loop forever.
+    /// </summary>
+    private static readonly TimeSpan ScrollCaptureTimeout = TimeSpan.FromSeconds(2);
+
     private readonly TabManager _tabs;
     private readonly Action<string> _log;
     private readonly TabSignalTracker _tracker = new();
@@ -216,6 +222,17 @@ public sealed class LifecycleEngine : IDisposable
         }
 
         var current = observation.CurrentState;
+        if (observation.NextState == current)
+        {
+            // The policy is idempotent (Math.Max(current, byTime) re-returns the
+            // state a hidden tab already holds). Re-applying it would repeat COM
+            // work and append a fake from==to transition every 10s, drowning the
+            // real transitions in the diagnostics ring. A failed earlier action
+            // did not advance the stored state, so its retry still differs and
+            // falls through here.
+            return;
+        }
+
         switch (observation.NextState)
         {
             case TabLifecycleState.Low when core is not null:
@@ -289,10 +306,11 @@ public sealed class LifecycleEngine : IDisposable
         if (string.Equals(_tabs.ActiveTabId, tabId, StringComparison.Ordinal))
         {
             // Activation raced the suspend. WebView2 auto-resumes on visibility,
-            // but resume explicitly so the memory target returns to Normal.
+            // but resume explicitly so the memory target returns to Normal. The
+            // activation event handler already recorded Frozen/Low->Active; do
+            // not append a duplicate transition here.
             RestoreActiveCore(tabId, core);
             _tracker.ResetForActivation(tabId);
-            Record(tabId, from, TabLifecycleState.Active, "activated during suspend");
             return;
         }
 
@@ -310,6 +328,24 @@ public sealed class LifecycleEngine : IDisposable
         if (string.IsNullOrWhiteSpace(url))
         {
             url = tab.Url;
+        }
+
+        if (core.IsSuspended)
+        {
+            // Frozen->Discarded is a normal path. A suspended renderer has its
+            // script timers paused, so ExecuteScriptAsync could never complete;
+            // resume briefly (the controller is about to be released anyway)
+            // and still bound the capture below.
+            try
+            {
+                core.Resume();
+            }
+            catch (Exception ex)
+            {
+                _log(
+                    $"[lifecycle] tab {tab.TabId} resume before discard failed: "
+                    + $"{ex.GetType().Name}: {ex.Message}");
+            }
         }
 
         var scrollY = await CaptureScrollYAsync(core);
@@ -338,7 +374,21 @@ public sealed class LifecycleEngine : IDisposable
     {
         try
         {
-            var json = await core.ExecuteScriptAsync("window.scrollY");
+            var scriptTask = core.ExecuteScriptAsync("window.scrollY");
+            var completed = await Task.WhenAny(scriptTask, Task.Delay(ScrollCaptureTimeout));
+            if (!ReferenceEquals(completed, scriptTask))
+            {
+                _log("[lifecycle] scroll capture timed out; discarding without scroll");
+                // Never let a late fault become unobserved.
+                _ = scriptTask.ContinueWith(
+                    task => _ = task.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                return 0;
+            }
+
+            var json = await scriptTask;
             if (string.IsNullOrWhiteSpace(json))
             {
                 return 0;

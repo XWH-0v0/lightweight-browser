@@ -140,6 +140,32 @@ public class TabSignalTrackerTests
     }
 
     [Fact]
+    public void Repeated_Hidden_Observations_Report_The_Same_Next_State()
+    {
+        // The engine skips actions when NextState == CurrentState; the policy
+        // must therefore keep returning the held state while nothing changed.
+        var tracker = new TabSignalTracker();
+        Observe(tracker, Start);
+
+        var low = Observe(tracker, Start + TimeSpan.FromSeconds(10));
+        Assert.Equal(TabLifecycleState.Low, low.NextState);
+        tracker.SetState("t1", low.NextState);
+
+        var stillLow = Observe(tracker, Start + TimeSpan.FromSeconds(11));
+        Assert.Equal(TabLifecycleState.Low, stillLow.CurrentState);
+        Assert.Equal(TabLifecycleState.Low, stillLow.NextState);
+
+        var frozen = Observe(tracker, Start + TimeSpan.FromSeconds(20));
+        Assert.Equal(TabLifecycleState.Low, frozen.CurrentState);
+        Assert.Equal(TabLifecycleState.Frozen, frozen.NextState);
+        tracker.SetState("t1", frozen.NextState);
+
+        var stillFrozen = Observe(tracker, Start + TimeSpan.FromSeconds(21));
+        Assert.Equal(TabLifecycleState.Frozen, stillFrozen.CurrentState);
+        Assert.Equal(TabLifecycleState.Frozen, stillFrozen.NextState);
+    }
+
+    [Fact]
     public void Remove_Forgets_A_Tab_So_A_Later_Observation_Starts_Fresh()
     {
         var tracker = new TabSignalTracker();
