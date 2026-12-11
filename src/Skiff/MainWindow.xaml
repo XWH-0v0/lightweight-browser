@@ -39,6 +39,10 @@
                            Foreground="#555555"
                            Text="热重启：等待页面就绪…"
                            TextTrimming="CharacterEllipsis" />
+                <TextBlock x:Name="RestartHistory"
+                           FontSize="12"
+                           Foreground="#333333"
+                           TextWrapping="Wrap" />
             </StackPanel>
         </Border>
         <Grid x:Name="BrowserContainer">

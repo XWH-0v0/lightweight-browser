@@ -21,7 +21,11 @@ public partial class MainWindow : Window
     private const string StartupUrl = "https://www.bilibili.com";
     private static readonly TimeSpan MemorySampleInterval = TimeSpan.FromSeconds(10);
 
+    /// <summary>How many completed restart outcomes stay on the persistent line.</summary>
+    private const int RestartHistoryLimit = 3;
+
     private readonly TabMemoryAggregator _memoryAggregator = new();
+    private readonly List<string> _restartHistory = new();
     private CoreWebView2Environment? _environment;
     private IProcessAccounting? _processAccounting;
     private DispatcherTimer? _memoryTimer;
@@ -86,9 +90,11 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// M0-3 prototype: capture the current main-video state with the monitor, then
-    /// prewarm a hidden replacement view, swap it in and dispose the old one. The
-    /// service reports each step through <see cref="ShowRestartStatus"/> so the
-    /// real-machine validation can record the ?t= conclusion and interruption time.
+    /// prewarm an offscreen-but-live replacement view, swap it in and dispose the
+    /// old one. The service reports each step through <see cref="ShowRestartStatus"/>
+    /// so the real-machine validation can record the ?t= conclusion and interruption
+    /// time; the completed outcome is also appended to the persistent
+    /// <see cref="RestartHistory"/> line.
     /// </summary>
     private async void HotRestartButton_Click(object sender, RoutedEventArgs e)
     {
@@ -105,7 +111,9 @@ public partial class MainWindow : Window
             if (!result.Succeeded || result.View is null || result.Monitor is null)
             {
                 // The old view was left active; the service already logged why.
-                RestartStatus.Text = $"热重启中止：{result.Detail}";
+                var aborted = $"热重启中止：{result.Detail}";
+                RestartStatus.Text = aborted;
+                AppendRestartHistory(aborted);
                 return;
             }
 
@@ -113,12 +121,16 @@ public partial class MainWindow : Window
             _activeBrowser = result.View;
             _activeBrowser.CoreWebView2.SourceChanged += ActiveBrowser_SourceChanged;
             AddressBar.Text = _activeBrowser.CoreWebView2.Source ?? string.Empty;
-            RestartStatus.Text =
+            var completed =
                 $"热重启完成（{PathLabel(result.Path)}，{result.Elapsed.TotalSeconds:F1}s）：{result.Detail}";
+            RestartStatus.Text = completed;
+            AppendRestartHistory(completed);
         }
         catch (Exception ex)
         {
-            RestartStatus.Text = $"热重启失败：{ex.Message}";
+            var failed = $"热重启失败：{ex.Message}";
+            RestartStatus.Text = failed;
+            AppendRestartHistory(failed);
             Debug.WriteLine($"[restart] failed: {ex}");
         }
         finally
@@ -132,6 +144,23 @@ public partial class MainWindow : Window
     {
         RestartStatus.Text = line;
         Debug.WriteLine(line);
+    }
+
+    /// <summary>
+    /// Restart outcomes need a surface that survives the progress line and the 10s
+    /// memory HUD update; keep the last few completed restart results visible so the
+    /// real-machine validation can read them after the fact.
+    /// </summary>
+    private void AppendRestartHistory(string outcome)
+    {
+        _restartHistory.Add($"[{DateTime.Now:HH:mm:ss}] {outcome}");
+        if (_restartHistory.Count > RestartHistoryLimit)
+        {
+            _restartHistory.RemoveAt(0);
+        }
+
+        RestartHistory.Text = string.Join(Environment.NewLine, _restartHistory);
+        Debug.WriteLine($"[restart][history] {outcome}");
     }
 
     private static string PathLabel(HotRestartPath path) => path switch

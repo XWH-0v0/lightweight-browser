@@ -43,20 +43,26 @@ public sealed record HotRestartResult(
 /// control in the same container instead of a raw <see cref="CoreWebView2Controller"/>.
 /// That control still creates its controller from the one shared environment
 /// (<see cref="CoreWebView2Environment"/>), gives us an HWND-backed surface WPF can
-/// hide/show, and keeps Task 1's single-WPF-WebView2 wiring intact. Because WPF
-/// cannot overlay an HWND-backed view with another view, the two views are siblings
-/// in a Grid and exactly one is visible at a time; <see cref="Visibility.Hidden"/>
-/// during prewarm keeps the hidden view laid out (so its controller has real
-/// bounds) while the old page keeps rendering.
+/// move/show/hide, and keeps Task 1's single-WPF-WebView2 wiring intact.
+///
+/// Prewarm visibility (real-machine fix, 2026-12-11): a <see cref="Visibility.Hidden"/>
+/// WPF WebView2 never loads its page — the HwndHost-backed surface is not alive, so
+/// the page stayed at readyState 0 and every restart aborted. The prewarmed view is
+/// therefore kept <see cref="Visibility.Visible"/> and given the browser area's size,
+/// but parked far outside the main window's client area with a negative margin.
+/// Windows clips child HWNDs to their parent, so the user never sees it, while the
+/// page is a normal, visible page that Bilibili loads like a real tab. The swap
+/// moves the view into the browser area in the same synchronous step that hides the
+/// old view.
 ///
 /// Flow (brief Step 5): capture the latest <see cref="PlayerState"/> from the active
-/// monitor → create the prewarmed view hidden → navigate to
-/// <c>Url + "?t=" + floor(currentTime)</c> → wait for readyState ≥ 3 and
-/// |currentTime − target| ≤ 2s (30s cap) → if the site ignored <c>?t=</c>, seek with
-/// a page script and record which path was used → show the new view / hide the old
-/// one → restore playbackRate/volume/muted via script → dispose the old controller.
-/// Disposing the old controller is the point: leaked renderers/workers/JS heap/GPU
-/// resources die with it.
+/// monitor → create the prewarmed view (visible to Chromium, offscreen to the user)
+/// → navigate to <c>Url + "?t=" + floor(currentTime)</c> → wait for readyState ≥ 3
+/// and |currentTime − target| ≤ 2s (30s cap) → if the site ignored <c>?t=</c>, seek
+/// with a page script and record which path was used → move the new view into place
+/// / hide the old one → restore playbackRate/volume/muted via script → dispose the
+/// old controller. Disposing the old controller is the point: leaked
+/// renderers/workers/JS heap/GPU resources die with it.
 /// </summary>
 public sealed class HotRestartService
 {
@@ -109,11 +115,24 @@ public sealed class HotRestartService
             $"captured url={state.Url} currentTime={Format(state.CurrentTime)}s target={Format(targetTime)}s "
             + $"rate={Format(state.PlaybackRate)} volume={Format(state.Volume)} part={state.PartIndex}");
 
-        var prewarmView = new WebView2 { Visibility = Visibility.Hidden };
+        // Keep the prewarm view Visible: a hidden WPF WebView2 never loads its
+        // page (real-machine finding, 2026-12-11). Give it the browser area's
+        // size so the site sees a normal viewport, but park it outside the
+        // window's client area — Windows clips child HWNDs to the parent, so the
+        // user never sees it and the old page keeps rendering on top.
+        var prewarmWidth = container.ActualWidth > 0 ? container.ActualWidth : 960;
+        var prewarmHeight = container.ActualHeight > 0 ? container.ActualHeight : 540;
+        var prewarmView = new WebView2
+        {
+            Width = prewarmWidth,
+            Height = prewarmHeight,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(-20000, 0, 0, 0),
+        };
         container.Children.Add(prewarmView);
 
-        // Hidden views still take place in layout (only Collapsed skips it), so
-        // force the arrange pass now: it gives the WPF control its HWND before
+        // Force the arrange pass now: it gives the WPF control its HWND before
         // WebView2 controller creation, and the controller then gets real bounds.
         prewarmView.UpdateLayout();
 
@@ -144,10 +163,17 @@ public sealed class HotRestartService
 
             Log($"ready via {readiness.Path}: {readiness.Detail}");
 
-            // Swap only after the new instance can play: hide the old HWND-backed
-            // view, reveal the prewarmed one.
+            // Swap only after the new instance can play. The prewarmed view is
+            // already Visible but parked outside the window; move it into the
+            // browser area in the same synchronous step that hides the old view,
+            // so the user never sees the loading page or a blank frame.
             activeView.Visibility = Visibility.Hidden;
-            prewarmView.Visibility = Visibility.Visible;
+            prewarmView.Margin = new Thickness(0);
+            prewarmView.Width = double.NaN;
+            prewarmView.Height = double.NaN;
+            prewarmView.HorizontalAlignment = HorizontalAlignment.Stretch;
+            prewarmView.VerticalAlignment = VerticalAlignment.Stretch;
+            prewarmView.UpdateLayout();
 
             var restoreDetail = await RestorePlaybackAsync(core, state);
 
