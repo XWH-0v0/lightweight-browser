@@ -10,15 +10,15 @@ namespace Skiff.Core.Settings;
 /// validation decision lives in <see cref="SettingsForm"/> so it is unit-testable
 /// without a UI.
 /// </summary>
-/// <param name="LowAfter">Hidden time before a tab drops to Low, as hh:mm:ss.</param>
-/// <param name="FrozenAfter">Hidden time before a tab freezes, as hh:mm:ss.</param>
-/// <param name="DiscardAfter">Hidden time before a tab is discarded, as hh:mm:ss.</param>
-/// <param name="AudioProtection">Audio-stop protection tail, as hh:mm:ss.</param>
+/// <param name="LowAfter">Hidden time before a tab drops to Low, as hh:mm:ss or, for a day or more, d.hh:mm:ss.</param>
+/// <param name="FrozenAfter">Hidden time before a tab freezes, as hh:mm:ss or, for a day or more, d.hh:mm:ss.</param>
+/// <param name="DiscardAfter">Hidden time before a tab is discarded, as hh:mm:ss or, for a day or more, d.hh:mm:ss.</param>
+/// <param name="AudioProtection">Audio-stop protection tail, as hh:mm:ss or, for a day or more, d.hh:mm:ss.</param>
 /// <param name="SoftMb">Watchdog soft budget in whole MiB.</param>
 /// <param name="HardMb">Watchdog hard budget in whole MiB.</param>
 /// <param name="SlopeMb">Watchdog growth-slope budget in whole MiB.</param>
-/// <param name="SlopeWindow">Watchdog slope look-back window, as hh:mm:ss.</param>
-/// <param name="MinRestartInterval">Watchdog restart debounce interval, as hh:mm:ss.</param>
+/// <param name="SlopeWindow">Watchdog slope look-back window, as hh:mm:ss or, for a day or more, d.hh:mm:ss.</param>
+/// <param name="MinRestartInterval">Watchdog restart debounce interval, as hh:mm:ss or, for a day or more, d.hh:mm:ss.</param>
 /// <param name="Whitelist">One whitelisted host per line.</param>
 /// <param name="BlocklistEnabled">Whether the tracker blocklist is active.</param>
 /// <param name="MseVideoBufferMb">Video MSE buffer cap in MiB; empty = official default.</param>
@@ -60,7 +60,8 @@ public static class SettingsForm
     public const long BytesPerMegabyte = 1024L * 1024L;
 
     /// <summary>
-    /// Fills the form from <paramref name="settings"/>: durations as hh:mm:ss,
+    /// Fills the form from <paramref name="settings"/>: durations as hh:mm:ss
+    /// (or d.hh:mm:ss for a day or more),
     /// budgets as whole MiB, an empty MSE field for the official default.
     /// </summary>
     public static SettingsFormData ToFormData(SkiffSettings settings)
@@ -152,29 +153,56 @@ public static class SettingsForm
         return true;
     }
 
+    /// <summary>Duration formats the form accepts, most common first.</summary>
+    /// <remarks>
+    /// Explicit formats are required: <see cref="TimeSpan.TryParse(string?, IFormatProvider, out TimeSpan)"/>
+    /// reads a three-part value whose first component is ≥ 24 as DAYS
+    /// (the <c>d:hh:mm:ss</c> form), so "24:00:00" would silently become 24 days.
+    /// Here bare hours are limited to 0-23 and anything ≥ 24 h must be written
+    /// day-qualified (<c>d.hh:mm:ss</c>), which is exactly what
+    /// <see cref="FormatDuration"/> emits.
+    /// </remarks>
+    private static readonly string[] DurationFormats =
+    [
+        @"hh\:mm\:ss",
+        @"h\:mm\:ss",
+        @"d\.hh\:mm\:ss",
+        @"d\.h\:mm\:ss",
+    ];
+
     /// <summary>
-    /// Parses a positive <c>hh:mm:ss</c> duration. A plain number is rejected on
-    /// purpose: <see cref="TimeSpan"/> would read "5" as five days, which is
-    /// never a threshold a user means to type. Zero and negative values are
-    /// rejected too because every field this parser feeds is a positive
-    /// threshold.
+    /// Parses a positive duration written as <c>hh:mm:ss</c> or, for values of a
+    /// day or more, <c>d.hh:mm:ss</c>. A plain number is rejected on purpose:
+    /// <see cref="TimeSpan"/> would read "5" as five days, which is never a
+    /// threshold a user means to type. Zero and negative values are rejected too
+    /// because every field this parser feeds is a positive threshold.
     /// </summary>
     public static bool TryParseDuration(string? text, out TimeSpan value)
     {
         value = default;
         var trimmed = text?.Trim();
-        if (string.IsNullOrEmpty(trimmed) || !trimmed.Contains(':', StringComparison.Ordinal))
+        if (string.IsNullOrEmpty(trimmed))
         {
             return false;
         }
 
-        return TimeSpan.TryParse(trimmed, CultureInfo.InvariantCulture, out value)
+        return TimeSpan.TryParseExact(
+                trimmed,
+                DurationFormats,
+                CultureInfo.InvariantCulture,
+                out value)
             && value > TimeSpan.Zero;
     }
 
-    /// <summary>Formats a duration as <c>hh:mm:ss</c> (invariant culture).</summary>
+    /// <summary>
+    /// Formats a duration as <c>hh:mm:ss</c>, or as <c>d.hh:mm:ss</c> once it is a
+    /// whole day or more (invariant culture). Dropping the day component here
+    /// would make every ≥24 h value impossible to round-trip.
+    /// </summary>
     public static string FormatDuration(TimeSpan value) =>
-        value.ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture);
+        value.Days > 0
+            ? value.ToString(@"d\.hh\:mm\:ss", CultureInfo.InvariantCulture)
+            : value.ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture);
 
     /// <summary>
     /// Parses an optional whole-MiB value: null/blank means "use the official
@@ -252,7 +280,8 @@ public static class SettingsForm
             return value;
         }
 
-        problems.Add($"{label}必须是大于 0 的时间（格式 hh:mm:ss）。");
+        problems.Add(
+            $"{label}必须是大于 0 的时间（格式 hh:mm:ss；≥24 小时用 d.hh:mm:ss，例如 1.00:00:00）。");
         return TimeSpan.Zero;
     }
 

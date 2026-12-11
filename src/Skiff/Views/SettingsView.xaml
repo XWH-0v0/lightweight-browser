@@ -47,7 +47,7 @@
 
         <ScrollViewer VerticalScrollBarVisibility="Auto">
             <StackPanel>
-                <TextBlock Text="标签生命周期（隐藏后经过的时间，hh:mm:ss）"
+                <TextBlock Text="标签生命周期（隐藏后经过的时间，hh:mm:ss；≥24 小时写成 d.hh:mm:ss）"
                            FontWeight="SemiBold"
                            Margin="0,8,0,6" />
 

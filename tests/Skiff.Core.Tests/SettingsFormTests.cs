@@ -93,10 +93,83 @@ public class SettingsFormTests
     [InlineData("00:05:00", 5)]
     [InlineData("02:00:00", 120)]
     [InlineData("00:00:30", 0)]
+    [InlineData("2:00:00", 120)]
+    [InlineData("1.00:00:00", 1440)]
+    [InlineData("1.02:03:04", 1563)]
     public void TryParseDuration_Accepts_Hh_Mm_Ss(string text, int expectedMinutes)
     {
         Assert.True(SettingsForm.TryParseDuration(text, out var value));
         Assert.Equal(expectedMinutes, (int)value.TotalMinutes);
+    }
+
+    [Fact]
+    public void TryParseDuration_Rejects_Bare_Hours_At_Or_Above_24()
+    {
+        // .NET TimeSpan.TryParse reads "24:00:00" as 24 DAYS (the day:hh:mm:ss
+        // form), so a 24-hour entry used to be stored 24× too large and could
+        // never round-trip. Bare hh must stay < 24; a day-qualified value is the
+        // explicit way to write 24h+.
+        Assert.False(SettingsForm.TryParseDuration("24:00:00", out _));
+        Assert.False(SettingsForm.TryParseDuration("30:00:00", out _));
+    }
+
+    [Fact]
+    public void FormatDuration_Keeps_The_Day_Component()
+    {
+        // Previously hh\:mm\:ss dropped Days, so 24h displayed as 00:00:00 and the
+        // next save rejected it.
+        Assert.Equal("1.00:00:00", SettingsForm.FormatDuration(TimeSpan.FromHours(24)));
+        Assert.Equal("1.06:00:00", SettingsForm.FormatDuration(TimeSpan.FromHours(30)));
+        Assert.Equal("02:00:00", SettingsForm.FormatDuration(TimeSpan.FromHours(2)));
+    }
+
+    [Theory]
+    [InlineData(0, 5, 0)] // 5 minutes
+    [InlineData(2, 0, 0)] // 2 hours
+    [InlineData(24, 0, 0)] // exactly 24 hours
+    [InlineData(30, 0, 0)] // 30 hours
+    [InlineData(26, 3, 4)] // 26h03m04s
+    public void Duration_Format_Then_Parse_Roundtrips(int hours, int minutes, int seconds)
+    {
+        var original = new TimeSpan(hours, minutes, seconds);
+
+        var text = SettingsForm.FormatDuration(original);
+
+        Assert.True(SettingsForm.TryParseDuration(text, out var parsed));
+        Assert.Equal(original, parsed);
+    }
+
+    [Fact]
+    public void TryBuild_Roundtrips_A_Discard_Threshold_Above_24_Hours()
+    {
+        var original = new SkiffSettings(
+            new LifecycleThresholds(
+                TimeSpan.FromMinutes(5),
+                TimeSpan.FromMinutes(30),
+                TimeSpan.FromHours(30),
+                TimeSpan.FromSeconds(60)),
+            WatchdogConfig.Default,
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+            BlocklistEnabled: true,
+            MseVideoBufferMb: null,
+            MseAudioBufferMb: null,
+            FollowSystemProxy: false);
+
+        var form = SettingsForm.ToFormData(original);
+        Assert.Equal("1.06:00:00", form.DiscardAfter);
+
+        Assert.True(SettingsForm.TryBuild(form, out var built, out var errors), string.Join("; ", errors));
+        Assert.Equal(TimeSpan.FromHours(30), built.Lifecycle.DiscardAfter);
+        Assert.Equal(original.Lifecycle, built.Lifecycle);
+    }
+
+    [Fact]
+    public void TryBuild_Rejects_A_Bare_24_Hour_Entry_Instead_Of_Storing_24_Days()
+    {
+        var form = SettingsForm.ToFormData(SkiffSettings.Default) with { DiscardAfter = "24:00:00" };
+
+        Assert.False(SettingsForm.TryBuild(form, out _, out var errors));
+        Assert.Contains(errors, error => error.Contains("Discard 阈值", StringComparison.Ordinal));
     }
 
     [Theory]
