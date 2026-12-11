@@ -480,3 +480,8 @@ $RECYCLE.BIN/
 
 # Vim temporary swap files
 *.swp
+
+# Local-only verification assets (user decision 2026-12-12: GitHub keeps project body + explanatory docs only)
+tests/
+scripts/m0/
+
