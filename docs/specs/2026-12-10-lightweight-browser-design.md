@@ -61,7 +61,7 @@
 | WebView2 内存 API | MemoryUsageTargetLevel（Low≈工作集裁剪、脚本保活）、TrySuspendAsync（≈冻结）、共享 Environment/UDF=共享 browser 进程；官方明确"长运行页面应定期刷新实例" | 02 §3.3 |
 | 隐藏实例资源 | canvas/WebGL/GPU 资源不因隐藏自动释放，需应用主动治理（godly-terminal 案例） | 02 §3.6 |
 | 取流契约 | playurl 需 WBI 签名 + 浏览器指纹风控（412/-352）；**必须复用真实页面已过风控的结果**，不自建 API 签名管线 | 03 §1 |
-| 流地址时效 | URL 120 分钟过期；CDN 校验 Referer/UA/cookie；mpv `--http-header-fields` 逗号分隔不可转义（JSON 值 cookie 会被切碎） | 03 §1.1/§2.3 |
+| 流地址时效 | URL 120 分钟过期；CDN 校验 Referer/UA/cookie；mpv `--http-header-fields` 逗号分隔；mpv ≥0.42 支持 `\,` 转义（2026-12-11 真机实测修订，见 docs/validation/m0-native-handoff.md §3），仍清洗含逗号/JSON 值 cookie（防御纵深） | 03 §1.1/§2.3 |
 | 弹幕 | XML（comment.bilibili.com/{cid}.xml）公开可用；protobuf 新接口需 WBI；ASS 路线丢高级/BAS 弹幕 | 03 §3 |
 | 法律 | ToS 字面禁止一切自动化获取；执法画像=公开分发+完整替代+绕会员。个人自用+辅助画像+不绕权益=风险显著降低但非零 | 03 §7 |
 | 先例工程坑 | 内嵌 mpv 必须 d3d11 context（AMD+OpenGL 黑屏/内存爆满先例）；音视频双轨同步；进度回写 | 03 §2.2/§4.4 |
@@ -211,9 +211,10 @@ Frozen ──隐藏≥2h 或 系统内存压力──▶ Discarded（销毁Contr
 
 #### 5.2.2 libmpv 宿主
 - 集成：libmpv-2.dll P/Invoke；`--wid=<子HWND>` 渲染进壳自有视频区；**强制 `--gpu-context=d3d11 --vo=gpu`（或 gpu-next）+ `--hwdec=d3d11va`**（AMD/OpenGL 先例坑）；硬解失败链 d3d11va→auto→no。
-- 有界内存配置（默认）：`--cache=yes --demuxer-max-bytes=96MiB --demuxer-max-back-bytes=32MiB`（比 mpv 默认 150/50 更紧；总占用目标 ≤400MB）；`--no-config` 隔离用户 mpv 配置。
+- 有界内存配置（默认，2026-12-11 真机实测修订）：`--cache=yes --demuxer-max-bytes=32MiB --demuxer-max-back-bytes=8MiB`（实测平台 ≈377MB 达 ≤400MB；原 96/32 实测 ≈460MB、48/16 ≈405MB 均超，见 m0-native-handoff.md §7）；`--no-config` 隔离用户 mpv 配置。
+- **TLS trust store（2026-12-11 实测新增）**：mpv libcurl 组件无默认 CA bundle，直连报证书验证失败；须提供 `--tls-ca-file=<CA bundle>`（或改 schannel 后端），**不得默认关闭 TLS 验证**。
 - 音视频双轨：视频 URL 为主流，`--audio-file=<音频URL>`（或 audio-add）；切换清晰度=取同 qn 的另一编码/码率 URL → `loadfile replace` + seek 续播。
-- HTTP 头转交：Referer/UA/cookie 经 `http-header-fields`；**cookie 清洗**：丢弃含逗号/JSON 值的非必需 cookie（如 bmg_af_sc），保留鉴权必需集（SESSDATA、buvid3、b_nut、DedeUserID、bili_jct 等，builder 以实测确定最小集）；头字段值去换行。
+- HTTP 头转交：Referer/UA/cookie 经 `http-header-fields`；**cookie 清洗**：丢弃含逗号/JSON 值的非必需 cookie（如 bmg_af_sc），保留鉴权必需集（**最小集实测={SESSDATA, buvid3}**，2026-12-11；5 项集亦过；缺 UA 得 403）；头字段值去换行。
 - **代理策略**（评审补充，本机实测见 §3.1）：mpv/FFmpeg 不读 Windows 系统代理设置。默认**直连** B 站 CDN（实测直连可用）；设置提供"跟随系统代理"开关——开启时向 mpv 宿主注入 `http_proxy`/`https_proxy` 环境变量（https 必须走环境变量，mpv `--http-proxy` 对 https 无效）。若页面（WebView2 跟随系统代理）经代理节点取流而 mpv 直连，出口 IP 不一致可能触发 CDN 拒绝/风控——M0 验证两条路径后确定默认值。
 - 播放控件：mpv 内置 OSC（或 uosc）承担进度/音量/倍速，避免 WPF airspace 叠加问题；壳侧另提供清晰度/弹幕开关/模式切换按钮（在视频区外的 WPF 栏）。
 - 进程隔离可选：libmpv 默认在壳进程内；若稳定性需要，M2 后期可改独立播放进程+IPC（builder 权衡，先 in-proc）。
