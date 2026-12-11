@@ -53,4 +53,35 @@ public sealed class TabMemoryAggregator
 
         return total;
     }
+
+    /// <summary>
+    /// True when <paramref name="pid"/> is mapped to two or more tabs. A shared
+    /// pid is still counted fully into each owning tab's <see cref="TabBytes"/>;
+    /// the flag only tells callers that attribution overlaps.
+    /// </summary>
+    public bool IsSharedPid(int pid)
+    {
+        var owningTabs = 0;
+
+        foreach (var ownedPids in _tabToPids.Values)
+        {
+            foreach (var ownedPid in ownedPids)
+            {
+                if (ownedPid != pid)
+                {
+                    continue;
+                }
+
+                owningTabs++;
+                break;
+            }
+
+            if (owningTabs >= 2)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 }
