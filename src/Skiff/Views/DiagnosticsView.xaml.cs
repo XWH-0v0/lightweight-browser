@@ -6,6 +6,7 @@ using System.Windows.Threading;
 using Microsoft.Win32;
 using Skiff.Core;
 using Skiff.Core.Diagnostics;
+using Skiff.Core.Restart;
 using Skiff.Services;
 
 namespace Skiff.Views;
@@ -89,14 +90,16 @@ public partial class DiagnosticsView : Window
     /// <summary>
     /// Groups the buffered process rows by (sample instant, tab) and sums their
     /// private bytes: the minimal "per-tab memory timeline" table. Newest first.
-    /// Longtask rows carry bytes 0 and are shown in the event log instead.
+    /// Longtask and restart rows carry event payloads rather than a per-tab
+    /// process breakdown, so they are shown in the event log / exported instead.
     /// </summary>
     private void RefreshMemoryTimeline()
     {
         _memoryRows.Clear();
 
         var rows = _log.Snapshot()
-            .Where(row => !string.Equals(row.Kind, LongTaskKind, StringComparison.Ordinal))
+            .Where(row => !string.Equals(row.Kind, LongTaskKind, StringComparison.Ordinal)
+                && !string.Equals(row.Kind, RestartDiagnostics.Kind, StringComparison.Ordinal))
             .GroupBy(row => (row.At, row.TabId))
             .OrderByDescending(group => group.Key.At)
             .Take(TimelineLimit);

@@ -6,8 +6,8 @@ namespace Skiff.Core.Settings;
 
 /// <summary>
 /// User-editable Skiff configuration: lifecycle and watchdog thresholds, the
-/// per-site unload whitelist, the tracker blocklist switch and the video/audio
-/// MSE buffer overrides.
+/// per-site unload whitelist, the tracker blocklist switch, the video/audio
+/// MSE buffer overrides and the governance "do not disturb" switch.
 /// </summary>
 /// <remarks>
 /// <see cref="Whitelist"/> is a mutable <see cref="HashSet{T}"/> and the
@@ -23,7 +23,8 @@ public record SkiffSettings(
     bool BlocklistEnabled,
     int? MseVideoBufferMb,
     int? MseAudioBufferMb,
-    bool FollowSystemProxy)
+    bool FollowSystemProxy,
+    bool DoNotDisturb = false)
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -34,8 +35,8 @@ public record SkiffSettings(
 
     /// <summary>
     /// Defaults: consumer lifecycle/watchdog thresholds, an empty whitelist,
-    /// blocklist enabled, automatic MSE buffer sizing (null overrides) and no
-    /// explicit system proxy following.
+    /// blocklist enabled, automatic MSE buffer sizing (null overrides), no
+    /// explicit system proxy following and governance active.
     /// </summary>
     /// <remarks>
     /// A fresh instance is returned on every access so that mutating one
@@ -48,7 +49,8 @@ public record SkiffSettings(
         BlocklistEnabled: true,
         MseVideoBufferMb: null,
         MseAudioBufferMb: null,
-        FollowSystemProxy: false);
+        FollowSystemProxy: false,
+        DoNotDisturb: false);
 
     /// <summary>
     /// Loads settings from <paramref name="path"/>. A missing, empty or corrupt
@@ -110,7 +112,8 @@ public record SkiffSettings(
             dto.BlocklistEnabled ?? Default.BlocklistEnabled,
             dto.MseVideoBufferMb,
             dto.MseAudioBufferMb,
-            dto.FollowSystemProxy ?? Default.FollowSystemProxy);
+            dto.FollowSystemProxy ?? Default.FollowSystemProxy,
+            dto.DoNotDisturb ?? Default.DoNotDisturb);
     }
 
     /// <summary>
@@ -125,5 +128,6 @@ public record SkiffSettings(
         bool? BlocklistEnabled,
         int? MseVideoBufferMb,
         int? MseAudioBufferMb,
-        bool? FollowSystemProxy);
+        bool? FollowSystemProxy,
+        bool? DoNotDisturb);
 }

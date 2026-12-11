@@ -13,6 +13,7 @@ using Skiff.Core;
 using Skiff.Core.Bookmarks;
 using Skiff.Core.Diagnostics;
 using Skiff.Core.Memory;
+using Skiff.Core.Restart;
 using Skiff.Core.Session;
 using Skiff.Services;
 using Skiff.Views;
@@ -35,6 +36,21 @@ public partial class MainWindow : Window
 
     /// <summary>How many completed restart outcomes stay on the persistent line.</summary>
     private const int RestartHistoryLimit = 3;
+
+    /// <summary>Reason token used for a user-triggered restart.</summary>
+    private const string RestartReasonManual = "manual";
+
+    /// <summary>System available physical memory below this fraction defers the prewarm.</summary>
+    private const double SystemMemoryLowFraction = 0.10;
+
+    /// <summary>
+    /// One tab's watchdog history is kept for the slope window plus one tick; older
+    /// points can never affect the decision.
+    /// </summary>
+    private static readonly TimeSpan WatchdogHistoryMargin = TimeSpan.FromSeconds(10);
+
+    /// <summary>Safety cap on history points per tab (10s ticks, ~10min window).</summary>
+    private const int WatchdogHistoryLimit = 200;
 
     /// <summary>
     /// Tab id written for sampled processes the frame map attributes to no tab
@@ -59,6 +75,8 @@ public partial class MainWindow : Window
 
     private readonly TabMemoryAggregator _memoryAggregator = new();
     private readonly List<string> _restartHistory = new();
+    private readonly Dictionary<string, List<TabMemoryPoint>> _watchdogHistory = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DateTimeOffset> _lastRestartAt = new(StringComparer.Ordinal);
     private readonly DiagnosticsLog _diagnostics = new();
     private readonly ObservableCollection<TabItemViewModel> _tabItems = [];
     private readonly ObservableCollection<BookmarkItemViewModel> _bookmarkItems = [];
@@ -66,6 +84,7 @@ public partial class MainWindow : Window
 
     private CoreWebView2Environment? _environment;
     private IProcessAccounting? _processAccounting;
+    private IReadOnlyList<ProcessSample> _lastSamples = Array.Empty<ProcessSample>();
     private DispatcherTimer? _memoryTimer;
     private DispatcherTimer? _sessionSaveTimer;
     private bool _samplingMemory;
@@ -122,12 +141,16 @@ public partial class MainWindow : Window
             RestoreSession();
 
             _processAccounting = new ProcessAccounting(_environment);
-            _hotRestart = new HotRestartService(_environment, ShowRestartStatus);
+            _hotRestart = new HotRestartService(_environment, _tabs, ShowRestartStatus);
 
             // Lifecycle ticks on the same 10s timer as the memory sampler
             // (StartMemorySampling). It is created after session restore so the
             // first tick already sees every restored tab.
             _lifecycle = new LifecycleEngine(_tabs, OnLifecycleLog);
+
+            // R6: the tab being hot-restarted must not be demoted (frozen/discarded)
+            // before its prewarm has been swapped in.
+            _lifecycle.IsPrewarmExempt = tabId => _hotRestart?.IsRestartExempt(tabId) == true;
             HotRestartButton.IsEnabled = true;
             StartMemorySampling();
         }
@@ -150,6 +173,11 @@ public partial class MainWindow : Window
         }
 
         _closing = true;
+
+        // Cancel the in-flight restart and release any prewarm controller the
+        // orchestrator has not adopted yet; otherwise its renderer would outlive
+        // the window (the process exit is the only other backstop).
+        _hotRestart?.CancelInflight();
         _sessionSaveTimer?.Stop();
         _memoryTimer?.Stop();
         _lifecycle?.Dispose();
@@ -157,6 +185,7 @@ public partial class MainWindow : Window
         // Persist the final tab list (including an empty one) and release every
         // controller so the shared WebView2 browser process can shut down.
         SaveSession();
+        _hotRestart?.Dispose();
         _tabs?.Dispose();
         try
         {
@@ -308,6 +337,13 @@ public partial class MainWindow : Window
         var tabs = _tabs;
         if (tabs is null)
         {
+            return;
+        }
+
+        if (_restarting)
+        {
+            // Minor (d): no competing tab creation while the swap reparents views.
+            ShowShellStatus("热重启进行中，暂时不能新建标签。");
             return;
         }
 
@@ -680,103 +716,348 @@ public partial class MainWindow : Window
         File.Move(tempPath, path, overwrite: true);
     }
 
-    // ---- hot restart (M0-3 prototype, active tab only) ------------------
+    // ---- hot restart (Task 11 orchestrator) -----------------------------
 
     /// <summary>
-    /// Captures the active tab's main-video state with its monitor, prewarms a
-    /// replacement controller in the shared environment, waits for it to reach
-    /// the captured position, swaps it in and releases the old controller. The
-    /// service reports each step through <see cref="ShowRestartStatus"/>; the
-    /// completed outcome is also appended to <see cref="RestartHistory"/>.
+    /// Manual restart. The orchestrator owns capture → prewarm → swap → verify →
+    /// rollback/cold routing; the shell only starts it with reason "manual",
+    /// reports the outcome and records the diagnostics row.
     /// </summary>
     private async void HotRestartButton_Click(object sender, RoutedEventArgs e)
     {
         var tabs = _tabs;
-        if (_restarting || _hotRestart is null || tabs?.ActiveTab is not { } active)
+        if (_restarting || _closing || _hotRestart is null || tabs?.ActiveTab is not { } active)
         {
             return;
         }
 
-        var controller = tabs.GetController(active.TabId);
-        var monitor = tabs.GetMonitor(active.TabId);
-        if (controller is null || monitor is null)
+        if (tabs.GetController(active.TabId) is null || tabs.GetMonitor(active.TabId) is null)
         {
             ShowShellStatus("当前标签尚未就绪，无法热重启。");
             return;
         }
 
+        await RunRestartAsync(
+            active.TabId,
+            RestartDecision.PrewarmRestart,
+            RestartReasonManual,
+            ResolveTabBytes(active.TabId, _lastSamples),
+            ResolveTabPid(active.TabId));
+    }
+
+    /// <summary>
+    /// One 10s-tick governance step for the active tab only: aggregate the
+    /// active tab's memory, feed its history (oldest first) to
+    /// <see cref="GrowthWatchdog"/> with system available memory and the 10%
+    /// low-memory threshold from <c>GlobalMemoryStatusEx</c>, then start the
+    /// orchestrator when a restart is warranted. Returns <c>null</c> for every
+    /// guard: no active/ready tab, no playing main video, do-not-disturb,
+    /// already restarting, or a non-positive memory attribution.
+    /// </summary>
+    /// <remarks>
+    /// Second-review guards: hidden-but-audible tabs are deliberately outside the
+    /// governance scope (design §12), so the watchdog never runs for them; the
+    /// "勿扰" setting skips governance entirely; the restarting tab is exempt from
+    /// lifecycle demotion through <see cref="LifecycleEngine.IsPrewarmExempt"/>.
+    /// </remarks>
+    private WatchdogTrigger? EvaluateWatchdog(IReadOnlyList<ProcessSample> samples, DateTimeOffset now)
+    {
+        var tabs = _tabs;
+        var lifecycle = _lifecycle;
+        if (tabs is null || lifecycle is null || _restarting || _closing)
+        {
+            return null;
+        }
+
+        var settings = lifecycle.Settings;
+        if (settings.DoNotDisturb)
+        {
+            Debug.WriteLine("[watchdog] skipped: do-not-disturb is on");
+            return null;
+        }
+
+        if (tabs.ActiveTab is not { } active)
+        {
+            return null;
+        }
+
+        var activeTabId = active.TabId;
+        var monitor = tabs.GetMonitor(activeTabId);
+        var player = monitor?.LatestState;
+        if (player is null || player.Paused || tabs.GetController(activeTabId) is null)
+        {
+            // Only the ACTIVE tab whose probe reports a playing MAIN video is in
+            // scope; a hidden audible tab must never be restarted behind the user.
+            return null;
+        }
+
+        var privateBytes = ResolveTabBytes(activeTabId, samples);
+        if (privateBytes <= 0)
+        {
+            return null;
+        }
+
+        var config = settings.Watchdog;
+        var history = GetWatchdogHistory(activeTabId);
+        history.Add(new TabMemoryPoint(now, privateBytes));
+        PruneWatchdogHistory(now, config, tabs);
+
+        var (availableBytes, lowMemoryThresholdBytes) = ReadSystemMemory();
+        var lastRestart = _lastRestartAt.TryGetValue(activeTabId, out var at)
+            ? at
+            : (DateTimeOffset?)null;
+        var decision = GrowthWatchdog.Evaluate(
+            history,
+            now,
+            videoPlaying: true,
+            lastRestart,
+            availableBytes,
+            lowMemoryThresholdBytes,
+            config);
+
+        if (decision == RestartDecision.None)
+        {
+            return null;
+        }
+
+        var reason = DescribeRestartReason(decision, history[^1], config);
+        var pid = ResolveTabPid(activeTabId);
+        Debug.WriteLine(
+            $"[watchdog {DateTime.Now:HH:mm:ss}] tab {activeTabId}: {decision} ({reason}) "
+            + $"bytes={privateBytes} available={availableBytes} threshold={lowMemoryThresholdBytes}");
+        return new WatchdogTrigger(activeTabId, decision, reason, privateBytes, pid);
+    }
+
+    /// <summary>
+    /// Shared restart entry point for the watchdog and the manual button. All
+    /// outcomes — done, aborted, rolled back, cold restarted, deferred — are
+    /// appended to <see cref="DiagnosticsLog"/> as one <c>Kind=Restart</c> row so
+    /// the existing CSV export carries trigger reason, duration and outcome.
+    /// </summary>
+    private async Task RunRestartAsync(
+        string tabId,
+        RestartDecision decision,
+        string reason,
+        long privateBytes,
+        int pid)
+    {
+        var service = _hotRestart;
+        if (service is null || decision == RestartDecision.None || _restarting || _closing)
+        {
+            return;
+        }
+
         _restarting = true;
         HotRestartButton.IsEnabled = false;
+        var stopwatch = Stopwatch.StartNew();
+        RestartOutcome outcome;
         try
         {
-            var result = await _hotRestart.RestartAsync(controller, monitor, tabs.Surface);
-            if (!result.Succeeded || result.Controller is null || result.Monitor is null)
-            {
-                // The old controller was left active; the service already logged why.
-                var aborted = $"热重启中止：{result.Detail}";
-                RestartStatus.Text = aborted;
-                AppendRestartHistory(aborted);
-                return;
-            }
-
-            try
-            {
-                tabs.AdoptController(active.TabId, result.Controller, result.Monitor);
-            }
-            catch (ArgumentException)
-            {
-                // The tab was closed while the restart was waiting for the prewarm;
-                // release the new controller instead of leaking its processes.
-                DisposeOrphan(result.Controller, result.Monitor);
-                ShowShellStatus("标签已关闭，热重启结果已释放。");
-                return;
-            }
-
-            AddressBar.Text = result.Controller.CoreWebView2?.Source ?? active.Url;
-            var completed =
-                $"热重启完成（{PathLabel(result.Path)}，{result.Elapsed.TotalSeconds:F1}s）：{result.Detail}";
-            RestartStatus.Text = completed;
-            AppendRestartHistory(completed);
+            outcome = await RestartOrchestrator.RunAsync(tabId, decision, service);
         }
         catch (Exception ex)
         {
-            var failed = $"热重启失败：{ex.Message}";
-            RestartStatus.Text = failed;
-            AppendRestartHistory(failed);
-            Debug.WriteLine($"[restart] failed: {ex}");
+            // Defensive only: RunAsync maps every restart fault to an outcome.
+            Debug.WriteLine($"[restart] orchestrator escaped: {ex}");
+            outcome = RestartOutcome.Deferred;
         }
         finally
         {
             _restarting = false;
-            HotRestartButton.IsEnabled = _hotRestart is not null;
+            HotRestartButton.IsEnabled = service is not null && !_closing;
         }
+
+        var elapsed = stopwatch.Elapsed;
+        _lastRestartAt[tabId] = DateTimeOffset.UtcNow;
+        AppendRestartDiagnostic(tabId, reason, outcome, elapsed, privateBytes, pid);
+
+        if (_closing)
+        {
+            return;
+        }
+
+        var summary = $"{RestartOutcomeLabel(outcome)}（{reason}，{elapsed.TotalSeconds:F1}s）";
+        RestartStatus.Text = summary;
+        AppendRestartHistory(summary);
+        ShowShellStatus($"热重启：{summary}");
+    }
+
+    /// <summary>
+    /// Appends the restart event to the same bounded diagnostics feed the memory
+    /// rows use, so the Task 10 CSV export needs no new code:
+    /// <c>at,tabId,pid,Restart,&lt;tab bytes&gt;,restart:&lt;Outcome&gt;;reason=...;ms=...</c>.
+    /// The pid is the old renderer pid when the frame map knows it.
+    /// </summary>
+    private void AppendRestartDiagnostic(
+        string tabId,
+        string reason,
+        RestartOutcome outcome,
+        TimeSpan elapsed,
+        long privateBytes,
+        int pid)
+    {
+        try
+        {
+            _diagnostics.Append(new DiagRow(
+                DateTimeOffset.Now,
+                tabId,
+                pid,
+                RestartDiagnostics.Kind,
+                privateBytes,
+                RestartDiagnostics.FormatEvent(outcome, reason, elapsed)));
+        }
+        catch (Exception ex)
+        {
+            // Diagnostics must never take down the restart/close path.
+            Debug.WriteLine($"[restart] diagnostics append failed: {ex}");
+        }
+    }
+
+    private static string RestartOutcomeLabel(RestartOutcome outcome) => outcome switch
+    {
+        RestartOutcome.Done => "热重启完成",
+        RestartOutcome.AbortedNoState => "无主视频状态，旧实例保留",
+        RestartOutcome.AbortedTimeout => "预热未就绪，旧实例保留",
+        RestartOutcome.RolledBack => "校验失败，已回滚到旧实例",
+        RestartOutcome.ColdRestarted => "校验失败，已冷重启",
+        RestartOutcome.Deferred => "低压降级冷重启/延后",
+        _ => outcome.ToString(),
+    };
+
+    private List<TabMemoryPoint> GetWatchdogHistory(string tabId)
+    {
+        if (!_watchdogHistory.TryGetValue(tabId, out var history))
+        {
+            history = new List<TabMemoryPoint>();
+            _watchdogHistory[tabId] = history;
+        }
+
+        return history;
+    }
+
+    private void PruneWatchdogHistory(DateTimeOffset now, WatchdogConfig config, TabManager tabs)
+    {
+        var retention = config.SlopeWindow + WatchdogHistoryMargin;
+        var live = new HashSet<string>(tabs.Tabs.Select(tab => tab.TabId), StringComparer.Ordinal);
+
+        foreach (var tabId in _watchdogHistory.Keys.ToArray())
+        {
+            if (!live.Contains(tabId))
+            {
+                _watchdogHistory.Remove(tabId);
+                continue;
+            }
+
+            var history = _watchdogHistory[tabId];
+            history.RemoveAll(point => point.At < now - retention);
+            if (history.Count > WatchdogHistoryLimit)
+            {
+                history.RemoveRange(0, history.Count - WatchdogHistoryLimit);
+            }
+        }
+
+        foreach (var tabId in _lastRestartAt.Keys.ToArray())
+        {
+            if (!live.Contains(tabId))
+            {
+                _lastRestartAt.Remove(tabId);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Memory attributed to <paramref name="tabId"/>. Task 8's process accounting
+    /// still maps every renderer to the single <c>main</c> tab, so when the frame
+    /// map has no entry for the real tab the renderer aggregate is the best
+    /// available proxy (the same measure the M0 HUD showed). A future real
+    /// per-tab frame map needs no change here.
+    /// </summary>
+    private long ResolveTabBytes(string tabId, IReadOnlyList<ProcessSample> samples)
+    {
+        if (samples.Count == 0)
+        {
+            return 0;
+        }
+
+        var bytes = _memoryAggregator.TabBytes(tabId, samples);
+        if (bytes > 0)
+        {
+            return bytes;
+        }
+
+        var frameMap = _processAccounting?.FrameMap;
+        if (frameMap is not null && frameMap.ContainsKey(tabId))
+        {
+            return 0;
+        }
+
+        return _memoryAggregator.TabBytes(ProcessAccounting.MainTabId, samples);
+    }
+
+    /// <summary>Old renderer pid for the diagnostics row, or 0 when unattributable.</summary>
+    private int ResolveTabPid(string tabId)
+    {
+        var frameMap = _processAccounting?.FrameMap;
+        if (frameMap is null)
+        {
+            return 0;
+        }
+
+        if (frameMap.TryGetValue(tabId, out var pids) && pids.Count > 0)
+        {
+            return pids[0];
+        }
+
+        return frameMap.TryGetValue(ProcessAccounting.MainTabId, out var mainPids) && mainPids.Count > 0
+            ? mainPids[0]
+            : 0;
+    }
+
+    private static string DescribeRestartReason(
+        RestartDecision decision,
+        TabMemoryPoint latest,
+        WatchdogConfig config)
+    {
+        if (decision == RestartDecision.DeferLowMemory)
+        {
+            return "low-memory";
+        }
+
+        if (latest.Bytes >= config.HardBytes)
+        {
+            return "hard-budget";
+        }
+
+        return latest.Bytes >= config.SoftBytes ? "soft-budget" : "slope";
+    }
+
+    /// <summary>
+    /// System available physical memory and the 10% low-memory threshold in
+    /// bytes, via <c>GlobalMemoryStatusEx</c>. A failed call reports "plenty
+    /// available" so a missing counter can only ever fail to defer, never
+    /// spuriously cold-restart.
+    /// </summary>
+    private static (long AvailableBytes, long LowThresholdBytes) ReadSystemMemory()
+    {
+        var status = new MemoryStatusEx
+        {
+            Length = (uint)Marshal.SizeOf<MemoryStatusEx>(),
+        };
+
+        if (!GlobalMemoryStatusEx(ref status) || status.TotalPhys == 0)
+        {
+            return (long.MaxValue, 1);
+        }
+
+        var total = (long)Math.Min(status.TotalPhys, long.MaxValue);
+        var available = (long)Math.Min(status.AvailPhys, long.MaxValue);
+        return (available, Math.Max(1L, (long)(total * SystemMemoryLowFraction)));
     }
 
     private void ShowRestartStatus(string line)
     {
         RestartStatus.Text = line;
         Debug.WriteLine(line);
-    }
-
-    private static void DisposeOrphan(CoreWebView2Controller controller, MonitorScript monitor)
-    {
-        try
-        {
-            monitor.Dispose();
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"[restart] orphan monitor dispose failed: {ex}");
-        }
-
-        try
-        {
-            controller.Close();
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"[restart] orphan controller close failed: {ex}");
-        }
     }
 
     /// <summary>
@@ -795,13 +1076,6 @@ public partial class MainWindow : Window
         RestartHistory.Text = string.Join(Environment.NewLine, _restartHistory);
         Debug.WriteLine($"[restart][history] {outcome}");
     }
-
-    private static string PathLabel(HotRestartPath path) => path switch
-    {
-        HotRestartPath.UrlTimestamp => "?t= 生效",
-        HotRestartPath.ScriptSeek => "?t= 未生效，加载后脚本 seek",
-        _ => "无恢复路径",
-    };
 
     private void ShowShellStatus(string message)
     {
@@ -860,16 +1134,38 @@ public partial class MainWindow : Window
     private async void MemoryTimer_Tick(object? sender, EventArgs e) => await SampleAndTickAsync();
 
     /// <summary>
-    /// One 10s pass shared by both M1 loops: sample the process memory HUD and
-    /// append the diagnostics rows it produced, then let the lifecycle engine
-    /// observe every tab. Diagnostics are appended before the lifecycle pass so
-    /// a window reported by a tab that gets discarded this tick is not lost.
+    /// One 10s pass shared by the M1 loops: sample the process memory HUD, append
+    /// the diagnostics rows it produced, let the lifecycle engine observe every
+    /// tab, then run the watchdog for the active playing tab and start the Task 11
+    /// orchestrator when a restart is warranted. Diagnostics are appended before
+    /// the lifecycle pass so a window reported by a tab that gets discarded this
+    /// tick is not lost.
     /// </summary>
     private async Task SampleAndTickAsync()
     {
         var samples = await SampleMemoryAsync();
+        if (samples.Count > 0)
+        {
+            // Keep the last complete snapshot for the manual-restart diagnostics
+            // row when a sampling overlap returns an empty batch.
+            _lastSamples = samples;
+        }
+
+        var now = DateTimeOffset.UtcNow;
         AppendDiagnosticsRows(DateTimeOffset.Now, samples);
         _lifecycle?.Tick();
+
+        if (EvaluateWatchdog(samples, now) is { } trigger)
+        {
+            // The orchestrator's guards keep exactly one attempt in flight; the
+            // await keeps the 10s tick from evaluating the same overage twice.
+            await RunRestartAsync(
+                trigger.TabId,
+                trigger.Decision,
+                trigger.Reason,
+                trigger.PrivateBytes,
+                trigger.Pid);
+        }
     }
 
     private async Task<IReadOnlyList<ProcessSample>> SampleMemoryAsync()
@@ -997,6 +1293,32 @@ public partial class MainWindow : Window
 
     private static string FormatMegabytes(long bytes) =>
         (bytes / (1024.0 * 1024.0)).ToString("F1", CultureInfo.InvariantCulture) + " MB";
+
+    /// <summary>One watchdog decision that should start a restart on the next step.</summary>
+    private readonly record struct WatchdogTrigger(
+        string TabId,
+        RestartDecision Decision,
+        string Reason,
+        long PrivateBytes,
+        int Pid);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MemoryStatusEx
+    {
+        public uint Length;
+        public uint MemoryLoad;
+        public ulong TotalPhys;
+        public ulong AvailPhys;
+        public ulong TotalPageFile;
+        public ulong AvailPageFile;
+        public ulong TotalVirtual;
+        public ulong AvailVirtual;
+        public ulong AvailExtendedVirtual;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GlobalMemoryStatusEx(ref MemoryStatusEx buffer);
 }
 
 /// <summary>Tab-strip row. Rebuilt from <see cref="TabManager.Tabs"/> on every change.</summary>

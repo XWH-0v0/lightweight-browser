@@ -27,6 +27,7 @@ public class SkiffSettingsTests
         Assert.Null(d.MseVideoBufferMb);
         Assert.Null(d.MseAudioBufferMb);
         Assert.False(d.FollowSystemProxy);
+        Assert.False(d.DoNotDisturb);
     }
 
     [Fact]
@@ -62,7 +63,8 @@ public class SkiffSettingsTests
                 BlocklistEnabled: false,
                 MseVideoBufferMb: 256,
                 MseAudioBufferMb: 64,
-                FollowSystemProxy: true);
+                FollowSystemProxy: true,
+                DoNotDisturb: true);
 
             original.Save(path);
             Assert.True(File.Exists(path));
@@ -77,6 +79,7 @@ public class SkiffSettingsTests
             Assert.Equal(original.MseVideoBufferMb, loaded.MseVideoBufferMb);
             Assert.Equal(original.MseAudioBufferMb, loaded.MseAudioBufferMb);
             Assert.Equal(original.FollowSystemProxy, loaded.FollowSystemProxy);
+            Assert.Equal(original.DoNotDisturb, loaded.DoNotDisturb);
             Assert.Equal(original.Whitelist.Count, loaded.Whitelist.Count);
             Assert.True(original.Whitelist.SetEquals(loaded.Whitelist));
         }
@@ -223,6 +226,7 @@ public class SkiffSettingsTests
         Assert.Equal(expected.MseVideoBufferMb, actual.MseVideoBufferMb);
         Assert.Equal(expected.MseAudioBufferMb, actual.MseAudioBufferMb);
         Assert.Equal(expected.FollowSystemProxy, actual.FollowSystemProxy);
+        Assert.Equal(expected.DoNotDisturb, actual.DoNotDisturb);
         Assert.Equal(expected.Whitelist.Count, actual.Whitelist.Count);
         Assert.True(expected.Whitelist.SetEquals(actual.Whitelist));
     }

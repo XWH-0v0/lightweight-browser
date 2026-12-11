@@ -217,7 +217,17 @@ public sealed class TabManager : IDisposable
     /// user still sees the tab. The active tab is never discarded (returns
     /// <c>false</c>); an unknown or already-discarded tab is a no-op.
     /// </summary>
-    public bool DiscardTab(string tabId)
+    public bool DiscardTab(string tabId) => DiscardTab(tabId, allowActive: false);
+
+    /// <summary>
+    /// Releases the tab's controller/monitor. <paramref name="allowActive"/>
+    /// exists for the Task 11 cold-restart fallback: a tab that must be rebuilt in
+    /// place is briefly active with no controller, and the immediate
+    /// <see cref="RebuildTabAsync"/> re-creates it before the user interacts. The
+    /// lifecycle engine still calls the default overload, which refuses the active
+    /// tab.
+    /// </summary>
+    public bool DiscardTab(string tabId, bool allowActive)
     {
         ThrowIfDisposed();
 
@@ -227,7 +237,7 @@ public sealed class TabManager : IDisposable
             return false;
         }
 
-        if (IsActive(entry))
+        if (!allowActive && IsActive(entry))
         {
             // Lifecycle policy never demotes the active tab; refuse defensively.
             Log($"tab {tabId} discard refused: tab is active");
@@ -408,7 +418,16 @@ public sealed class TabManager : IDisposable
     /// has already disposed the previous controller, so the manager only rewires
     /// its own references and event handlers.
     /// </summary>
-    public void AdoptController(string tabId, CoreWebView2Controller controller, MonitorScript monitor)
+    /// <param name="moveFocus">
+    /// Move keyboard focus into the new view. Task 11 passes <c>false</c> when the
+    /// user's focus was outside the browser area (e.g. in the address bar) so an
+    /// automatic restart cannot steal it.
+    /// </param>
+    public void AdoptController(
+        string tabId,
+        CoreWebView2Controller controller,
+        MonitorScript monitor,
+        bool moveFocus = true)
     {
         ArgumentNullException.ThrowIfNull(controller);
         ArgumentNullException.ThrowIfNull(monitor);
@@ -423,7 +442,7 @@ public sealed class TabManager : IDisposable
         ApplyGeometry(controller);
         if (IsActive(entry))
         {
-            ShowController(entry);
+            ShowController(entry, moveFocus);
         }
         else
         {

@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using Microsoft.Web.WebView2.Core;
 using Skiff.Core.Player;
+using Skiff.Core.Restart;
 using DrawingRectangle = System.Drawing.Rectangle;
 
 namespace Skiff.Services;
@@ -9,7 +11,7 @@ namespace Skiff.Services;
 /// <summary>Resume mechanism that actually put the prewarmed video at the target position.</summary>
 public enum HotRestartPath
 {
-    /// <summary>Restart aborted, so no resume path completed.</summary>
+    /// <summary>No resume path completed (aborted, rolled back or cold restarted).</summary>
     None = 0,
 
     /// <summary>The site honored the <c>?t=</c> URL timestamp.</summary>
@@ -19,184 +21,613 @@ public enum HotRestartPath
     ScriptSeek,
 }
 
-/// <summary>Outcome of one prototype hot restart.</summary>
-/// <param name="Succeeded">True when the new controller is live and the old one was released.</param>
-/// <param name="Path">Resume mechanism used to reach the captured position.</param>
-/// <param name="Elapsed">Wall time from request to completed swap.</param>
-/// <param name="Detail">Human-readable readiness/restore numbers for the status bar and validation log.</param>
-/// <param name="Controller">The new controller on success; <c>null</c> on abort.</param>
-/// <param name="Monitor">The monitor attached to <paramref name="Controller"/> on success; <c>null</c> on abort.</param>
-public sealed record HotRestartResult(
-    bool Succeeded,
-    HotRestartPath Path,
-    TimeSpan Elapsed,
-    string Detail,
-    CoreWebView2Controller? Controller,
-    MonitorScript? Monitor);
-
 /// <summary>
-/// M0-3 prototype of prewarm hot restart, adapted to Task 8's per-tab raw
-/// <see cref="CoreWebView2Controller"/> hosting (the WPF control was dropped so
-/// the shell can expose the real controller to the lifecycle engine).
-///
-/// Prewarm visibility: the replacement controller is created in the same
-/// browser-area HWND, <c>IsVisible = true</c> and sized to the tab area, but
-/// positioned far outside the parent window with a negative Bounds X. Windows
-/// clips child HWNDs to their parent, so the user never sees it, while the page
-/// is a normal, visible page that the site loads like a real tab (the hidden-page
-/// throttling that broke the first prototype does not apply to a visible window).
-///
-/// Flow: capture the latest <see cref="PlayerState"/> from the active monitor →
-/// create the prewarmed controller → navigate to <c>Url + "?t=" + floor(currentTime)</c>
-/// → wait for readyState ≥ 3 and |currentTime − target| ≤ 2s (30s cap) → if the
-/// site ignored <c>?t=</c>, seek with a page script and record which path was
-/// used → make the new controller visible at the tab bounds and hide the old one
-/// → restore playbackRate/volume/muted via script → dispose the old monitor and
-/// controller. Disposing the old controller is the point: leaked renderers /
-/// workers / JS heap / GPU resources die with it.
+/// Task 11 production hot restart: the <see cref="IRestartServices"/>
+/// implementation behind <see cref="RestartOrchestrator"/>. It owns the raw
+/// WebView2 side of every step the pure orchestrator drives:
+/// <list type="bullet">
+/// <item><b>Prewarm</b>: a replacement <c>CoreWebView2Controller</c> is created in
+/// the browser-area HWND, sized to the tab, parked at <c>Bounds.X = -20000</c> and
+/// kept <c>IsVisible = true</c>. M0-3 proved a hidden-from-user but visible page
+/// loads exactly like a real tab (the hidden-page throttling that broke the first
+/// prototype does not apply). The page is muted and force-played through
+/// <c>__skiff.mainVideo()</c> from the moment it exists, so the multi-second
+/// prewarm window cannot play audio over the old page; it is not focusable by the
+/// shell (raw controllers are never in WPF's tab order and the shell never calls
+/// <c>MoveFocus</c> on a prewarm), and the tab being restarted is exempted from
+/// lifecycle demotion until the swap finishes.</item>
+/// <item><b>WaitReady</b>: <c>readyState ≥ 3</c> AND ≥10s buffered ahead of the
+/// target AND |currentTime − target| ≤ 2s. Bilibili's <c>?t=</c> is preferred;
+/// if the position is still wrong after a short grace the service falls back to
+/// an explicit <c>__skiff.seek()</c> and records <see cref="HotRestartPath.ScriptSeek"/>.</item>
+/// <item><b>Swap</b>: restore rate/volume/muted/paused/fullscreen on the new
+/// instance, hide the old controller, adopt the new one in <see cref="TabManager"/>,
+/// move keyboard focus only when the old view had it, then release the old
+/// controller/monitor. The release is best effort: if it fails the old
+/// controller is kept alive so <see cref="RollbackAsync"/> can still restore it.</item>
+/// <item><b>Verify</b>: the swapped-in instance must be in the captured play/pause
+/// state within 5s at the position extrapolated from the target (playback rate
+/// applied), ±2s.</item>
+/// <item><b>Rollback</b>: re-adopt the still-alive old instance and release the
+/// new one, or throw when it is already gone (the orchestrator then cold
+/// restarts).</item>
+/// <item><b>Cold restart</b>: release the tab's controller, rebuild it from the
+/// shared environment, seek back to the captured position and restore playback.</item>
+/// </list>
+/// Must be used on the WPF UI thread: WebView2 controllers are UI-thread affine.
 /// </summary>
-public sealed class HotRestartService
+public sealed class HotRestartService : IRestartServices, IDisposable
 {
     private const int ReadyStateHaveFutureData = 3;
+
+    /// <summary>Position tolerance for readiness, verification and cold-restore seek.</summary>
     private const double ProgressToleranceSeconds = 2.0;
+
+    /// <summary>How far ahead of the target a prewarm must have buffered.</summary>
+    private const double RequiredBufferedSeconds = 10.0;
 
     /// <summary>X position that parks the prewarmed window outside the parent's client area.</summary>
     private const int OffscreenLeft = -20000;
 
-    private static readonly TimeSpan ReadyTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(250);
 
     /// <summary>
-    /// How long a ready-but-wrong-position page may settle before the probe decides
-    /// <c>?t=</c> was not honored and falls back to a script seek. Sites may apply
-    /// the timestamp asynchronously after the player becomes ready.
+    /// How long a ready-but-wrong-position prewarm may wait for <c>?t=</c> before
+    /// the service falls back to a page script seek (sites may apply the
+    /// timestamp asynchronously after the player becomes ready).
     /// </summary>
     private static readonly TimeSpan UrlTimestampGrace = TimeSpan.FromSeconds(2);
 
-    private readonly CoreWebView2Environment _environment;
-    private readonly Action<string> _log;
+    private static readonly TimeSpan ColdReadyTimeout = TimeSpan.FromSeconds(15);
 
-    public HotRestartService(CoreWebView2Environment environment, Action<string>? log = null)
+    /// <summary>
+    /// Runs in the prewarmed document from creation: mute the main video and try
+    /// to start it (muted autoplay is allowed), so the prewarm window is silent
+    /// and has a chance to buffer. <see cref="BuildRestoreScript"/> clears the
+    /// flag and restores the captured mute state at swap time.
+    /// </summary>
+    private const string PrewarmMuteScript = """
+        (() => {
+            try {
+                window.__skiffPrewarmMute = true;
+                const tick = () => {
+                    try {
+                        if (!window.__skiffPrewarmMute) {
+                            window.clearInterval(timer);
+                            return;
+                        }
+                        const video = (window.__skiff && typeof window.__skiff.mainVideo === 'function')
+                            ? window.__skiff.mainVideo()
+                            : document.querySelector('video');
+                        if (!video) { return; }
+                        video.muted = true;
+                        const playing = video.play();
+                        if (playing && typeof playing.catch === 'function') { playing.catch(() => {}); }
+                    } catch (e) {
+                        // Best effort only; muting is the important half.
+                    }
+                };
+                const timer = window.setInterval(tick, 100);
+                tick();
+                window.setTimeout(() => {
+                    try { window.clearInterval(timer); } catch (e) { }
+                }, 60000);
+            } catch (e) {
+                // Never break the prewarmed page.
+            }
+        })()
+        """;
+
+    private readonly CoreWebView2Environment _environment;
+    private readonly TabManager _tabs;
+    private readonly Action<string> _log;
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly Dictionary<string, PrewarmSession> _sessions = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _restartingTabs = new(StringComparer.Ordinal);
+
+    private string? _pendingCaptureTabId;
+    private PlayerState? _pendingCaptureState;
+    private bool _disposed;
+
+    public HotRestartService(
+        CoreWebView2Environment environment,
+        TabManager tabs,
+        Action<string>? log = null)
     {
         _environment = environment ?? throw new ArgumentNullException(nameof(environment));
+        _tabs = tabs ?? throw new ArgumentNullException(nameof(tabs));
         _log = log ?? (_ => { });
     }
 
     /// <summary>
-    /// Runs one hot restart on the active tab. Must be called on the UI thread:
-    /// WebView2 controllers are UI-thread affine, and the awaits deliberately keep
-    /// the UI SynchronizationContext. On success the caller must hand the returned
-    /// controller/monitor to <see cref="TabManager.AdoptController"/>; the old
-    /// controller is already closed.
+    /// LifecycleEngine R6 hook: true while <paramref name="tabId"/> has an
+    /// in-flight restart, so the engine must not demote that tab before the swap
+    /// completes. The prewarm instance itself is not a tab entry (the lifecycle
+    /// engine never sees it); the exempted tab is the one whose content is being
+    /// replaced.
     /// </summary>
-    public async Task<HotRestartResult> RestartAsync(
-        CoreWebView2Controller activeController,
-        MonitorScript activeMonitor,
-        BrowserSurface surface,
-        CancellationToken cancellationToken = default)
+    public bool IsRestartExempt(string tabId) =>
+        !_disposed && _restartingTabs.Contains(tabId);
+
+    /// <summary>
+    /// Cancels the in-flight attempt. Called from <c>Window_Closing</c>: all
+    /// polling loops observe the token, and <see cref="Dispose"/> then releases
+    /// any prewarm controller the orchestrator has not adopted yet.
+    /// </summary>
+    public void CancelInflight()
     {
-        ArgumentNullException.ThrowIfNull(activeController);
-        ArgumentNullException.ThrowIfNull(activeMonitor);
-        ArgumentNullException.ThrowIfNull(surface);
-
-        var stopwatch = Stopwatch.StartNew();
-        var state = activeMonitor.LatestState;
-        if (state is null)
+        if (_disposed)
         {
-            return Fail(stopwatch, "当前页面没有可捕获的主视频状态（无主视频或探针尚未上报）");
+            return;
         }
-
-        var targetTime = Math.Floor(state.CurrentTime);
-        Log(
-            $"captured url={state.Url} currentTime={Format(state.CurrentTime)}s target={Format(targetTime)}s "
-            + $"rate={Format(state.PlaybackRate)} volume={Format(state.Volume)} part={state.PartIndex}");
-
-        var width = (int)Math.Round(Math.Max(1.0, surface.ActualWidth), MidpointRounding.AwayFromZero);
-        var height = (int)Math.Round(Math.Max(1.0, surface.ActualHeight), MidpointRounding.AwayFromZero);
-        var scale = surface.RasterizationScale;
-
-        CoreWebView2Controller? prewarm = null;
-        MonitorScript? prewarmMonitor = null;
-        var prewarmDisposed = false;
 
         try
         {
-            prewarm = await _environment.CreateCoreWebView2ControllerAsync(surface.BrowserHostHwnd);
-            prewarm.BoundsMode = CoreWebView2BoundsMode.UseRasterizationScale;
-            prewarm.RasterizationScale = scale;
-            PlaceController(prewarm, OffscreenLeft, width, height);
-            prewarm.IsVisible = true;
-
-            var prewarmCore = prewarm.CoreWebView2
-                ?? throw new InvalidOperationException("预热 WebView 未初始化 CoreWebView2。");
-            prewarmMonitor = new MonitorScript(prewarmCore);
-            await prewarmMonitor.InstallAsync();
-
-            var url = AppendTimeParameter(state.Url, (long)targetTime);
-            Log($"prewarm navigate {url}");
-            prewarmCore.Navigate(url);
-
-            var readiness = await WaitForReadyAsync(prewarmCore, prewarmMonitor, targetTime, stopwatch, cancellationToken);
-            if (!readiness.Succeeded)
-            {
-                DisposePrewarm(prewarm, prewarmMonitor);
-                prewarmDisposed = true;
-                return Fail(stopwatch, readiness.Detail);
-            }
-
-            Log($"ready via {readiness.Path}: {readiness.Detail}");
-
-            // Swap only after the new instance can play: move the prewarmed
-            // controller into the visible tab area and hide the old one in the
-            // same synchronous step, so the user never sees the loading page.
-            activeController.IsVisible = false;
-            prewarm.BoundsMode = CoreWebView2BoundsMode.UseRasterizationScale;
-            prewarm.RasterizationScale = scale;
-            PlaceController(prewarm, 0, width, height);
-            prewarm.IsVisible = true;
-
-            var restoreDetail = await RestorePlaybackAsync(prewarmCore, state);
-
-            // Release the old controller last, after the new one is already on
-            // screen; a dispose failure is logged rather than blanking the tab.
-            DisposeMonitor(activeMonitor);
-            try
-            {
-                activeController.Close();
-            }
-            catch (Exception ex)
-            {
-                Log($"old controller close failed: {ex.GetType().Name}: {ex.Message}");
-            }
-
-            var detail = $"{readiness.Detail}; {restoreDetail}";
-            Log($"completed in {Format(stopwatch.Elapsed.TotalSeconds)}s via {readiness.Path}: {detail}");
-            return new HotRestartResult(true, readiness.Path, stopwatch.Elapsed, detail, prewarm, prewarmMonitor);
+            _lifetime.Cancel();
         }
-        catch (OperationCanceledException)
+        catch (ObjectDisposedException)
         {
-            if (!prewarmDisposed)
+            // Nothing to cancel after Dispose.
+        }
+    }
+
+    // ---- IRestartServices ------------------------------------------------
+
+    /// <inheritdoc />
+    public Task<PlayerState?> CaptureAsync(string tabId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(tabId);
+
+        if (_disposed)
+        {
+            return Task.FromResult<PlayerState?>(null);
+        }
+
+        // Arm the R6 exemption and remember which tab the following PrewarmAsync
+        // belongs to (the pinned Prewarm signature carries no tab id). The
+        // orchestrator runs attempts one at a time.
+        _restartingTabs.Add(tabId);
+        _pendingCaptureTabId = tabId;
+
+        var state = _tabs.GetMonitor(tabId)?.LatestState;
+        if (state is null)
+        {
+            // Nothing will be created for this attempt; do not leave the tab
+            // exempt forever.
+            _restartingTabs.Remove(tabId);
+            if (string.Equals(_pendingCaptureTabId, tabId, StringComparison.Ordinal))
             {
-                DisposePrewarm(prewarm, prewarmMonitor);
+                _pendingCaptureTabId = null;
+                _pendingCaptureState = null;
             }
 
-            throw;
+            Log($"capture: tab {tabId} has no main-video state");
+            return Task.FromResult<PlayerState?>(null);
+        }
+
+        _pendingCaptureState = state;
+        Log(
+            $"captured url={state.Url} currentTime={Format(state.CurrentTime)}s "
+            + $"rate={Format(state.PlaybackRate)} volume={Format(state.Volume)} "
+            + $"muted={state.Muted} paused={state.Paused} fullscreen={state.Fullscreen} "
+            + $"part={state.PartIndex}");
+        return Task.FromResult<PlayerState?>(state);
+    }
+
+    /// <inheritdoc />
+    public async Task<string> PrewarmAsync(string url, double t, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(url);
+        ThrowIfDisposed();
+
+        var tabId = _pendingCaptureTabId;
+        var expectedState = _pendingCaptureState;
+        _pendingCaptureTabId = null;
+        _pendingCaptureState = null;
+
+        var handle = Guid.NewGuid().ToString("N");
+        var targetTime = Math.Floor(t);
+        CoreWebView2Controller? controller = null;
+        MonitorScript? monitor = null;
+
+        try
+        {
+            if (expectedState is null)
+            {
+                throw new InvalidOperationException("Prewarm requires a preceding CaptureAsync.");
+            }
+
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetime.Token);
+            linked.Token.ThrowIfCancellationRequested();
+
+            var surface = _tabs.Surface;
+            var width = (int)Math.Round(Math.Max(1.0, surface.ActualWidth), MidpointRounding.AwayFromZero);
+            var height = (int)Math.Round(Math.Max(1.0, surface.ActualHeight), MidpointRounding.AwayFromZero);
+
+            controller = await _environment.CreateCoreWebView2ControllerAsync(surface.BrowserHostHwnd);
+            linked.Token.ThrowIfCancellationRequested();
+
+            controller.BoundsMode = CoreWebView2BoundsMode.UseRasterizationScale;
+            controller.RasterizationScale = surface.RasterizationScale;
+            controller.Bounds = new DrawingRectangle(OffscreenLeft, 0, width, height);
+
+            // M0-3: a visible (to the engine) page loads normally; clipping by the
+            // parent HWND keeps it out of sight. IsVisible=false would throttle it.
+            controller.IsVisible = true;
+
+            // Minor (b): a raw CoreWebView2Controller has no Focusable property.
+            // The shell never calls MoveFocus on a prewarm controller and this
+            // offscreen child is clipped by the browser surface, so Tab traversal
+            // and keyboard focus cannot land on the prewarmed page.
+
+            var core = controller.CoreWebView2
+                ?? throw new InvalidOperationException("预热 WebView 未初始化 CoreWebView2。");
+            monitor = new MonitorScript(core);
+            await monitor.InstallAsync();
+
+            // Minor (a): mute/force-play the main video before the real navigation
+            // so the prewarm window cannot play audio over the old page.
+            await core.AddScriptToExecuteOnDocumentCreatedAsync(PrewarmMuteScript);
+
+            var targetUrl = AppendTimeParameter(url, (long)targetTime);
+            Log($"prewarm {handle[..8]} navigate {targetUrl}");
+            core.Navigate(targetUrl);
+
+            _sessions[handle] = new PrewarmSession(handle, tabId, targetTime, controller, monitor)
+            {
+                ExpectedState = expectedState,
+            };
+            controller = null; // ownership moved to the session
+            monitor = null;
+            return handle;
         }
         catch (Exception ex)
         {
-            if (!prewarmDisposed)
-            {
-                DisposePrewarm(prewarm, prewarmMonitor);
-            }
-
-            return Fail(stopwatch, $"预热失败：{ex.GetType().Name}: {ex.Message}");
+            DisposePrewarmParts(monitor, controller);
+            ClearRestart(tabId);
+            Log($"prewarm {handle[..8]} failed: {ex.GetType().Name}: {ex.Message}");
+            throw;
         }
     }
+
+    /// <inheritdoc />
+    public async Task<bool> WaitReadyAsync(string handle, double targetTime, TimeSpan timeout)
+    {
+        if (_disposed || !_sessions.TryGetValue(handle, out var session))
+        {
+            return false;
+        }
+
+        var stopwatch = Stopwatch.StartNew();
+        var seekAttempted = false;
+        DateTimeOffset? readySince = null;
+        var lastDescription = "尚未收到主视频状态";
+
+        while (stopwatch.Elapsed < timeout)
+        {
+            _lifetime.Token.ThrowIfCancellationRequested();
+
+            var monitor = session.Monitor;
+            var state = monitor.LatestState;
+            if (state is not null)
+            {
+                var ready = monitor.LatestReadyState >= ReadyStateHaveFutureData;
+                var bufferedAhead = monitor.LatestBufferedEnd - targetTime;
+                lastDescription =
+                    $"readyState={monitor.LatestReadyState}, currentTime={Format(state.CurrentTime)}, "
+                    + $"target={Format(targetTime)}, bufferedAhead={Format(bufferedAhead)}";
+
+                if (ready && bufferedAhead >= RequiredBufferedSeconds)
+                {
+                    readySince ??= DateTimeOffset.UtcNow;
+                    if (Math.Abs(state.CurrentTime - targetTime) <= ProgressToleranceSeconds)
+                    {
+                        session.Path = seekAttempted ? HotRestartPath.ScriptSeek : HotRestartPath.UrlTimestamp;
+                        Log($"ready via {session.Path}: {lastDescription}");
+                        return true;
+                    }
+
+                    // The page is ready but at the wrong position. Give the site a
+                    // grace period to apply ?t= on its own, then seek explicitly.
+                    if (!seekAttempted && DateTimeOffset.UtcNow - readySince.Value >= UrlTimestampGrace)
+                    {
+                        Log($"?t= 未生效（{lastDescription}），改用加载后脚本 seek");
+                        seekAttempted = true;
+                        var core = session.Controller.CoreWebView2;
+                        if (core is not null)
+                        {
+                            var result = await core.ExecuteScriptAsync(BuildSeekScript(targetTime));
+                            Log($"script seek -> {result}");
+                        }
+                    }
+                }
+            }
+
+            await Task.Delay(PollInterval);
+        }
+
+        Log($"wait ready timeout {Format(timeout.TotalSeconds)}s: {lastDescription}");
+        return false;
+    }
+
+    /// <inheritdoc />
+    public async Task SwapAsync(string oldTabId, string newHandle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(oldTabId);
+        ThrowIfDisposed();
+
+        if (!_sessions.TryGetValue(newHandle, out var session))
+        {
+            throw new InvalidOperationException($"Unknown prewarm handle '{newHandle}'.");
+        }
+
+        if (session.Swapped)
+        {
+            throw new InvalidOperationException($"Prewarm handle '{newHandle}' was already swapped in.");
+        }
+
+        session.OldTabId ??= oldTabId;
+        try
+        {
+            var oldController = _tabs.GetController(oldTabId);
+            var oldMonitor = _tabs.GetMonitor(oldTabId);
+            if (oldController is null || oldMonitor is null)
+            {
+                throw new InvalidOperationException($"Tab '{oldTabId}' has no live controller to swap out.");
+            }
+
+            var core = session.Controller.CoreWebView2
+                ?? throw new InvalidOperationException("预热 WebView 未初始化 CoreWebView2。");
+
+            var focusInBrowser = IsKeyboardFocusInsideBrowser();
+            session.OldController = oldController;
+            session.OldMonitor = oldMonitor;
+
+            // Restore while the new controller is still offscreen: rate/volume/
+            // muted/paused/fullscreen are all in place before the user sees it.
+            var restoreDetail = await RestorePlaybackAsync(core, session.ExpectedState);
+            Log($"swap restore: {restoreDetail}");
+
+            oldController.IsVisible = false;
+            _tabs.AdoptController(oldTabId, session.Controller, session.Monitor, moveFocus: focusInBrowser);
+
+            session.Swapped = true;
+            session.SwappedAt = DateTimeOffset.UtcNow;
+            session.SwapPosition = session.Monitor.LatestState?.CurrentTime ?? session.TargetTime;
+
+            // Release the old renderer last; a failed close leaves it available for
+            // a rollback and is logged instead of blanking the tab.
+            if (TryCloseController(oldController))
+            {
+                session.OldDisposed = true;
+                session.OldController = null;
+                DisposeMonitor(oldMonitor);
+                session.OldMonitor = null;
+            }
+            else
+            {
+                Log($"old controller close failed; rollback stays available for tab {oldTabId}");
+            }
+
+            Log($"swapped tab {oldTabId} via {session.Path}");
+        }
+        finally
+        {
+            // The swap is the end of the demotion-exemption window.
+            ClearRestart(oldTabId);
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> VerifyAsync(string handle, PlayerState expected, TimeSpan window)
+    {
+        if (_disposed || !_sessions.TryGetValue(handle, out var session) || !session.Swapped)
+        {
+            return false;
+        }
+
+        var stopwatch = Stopwatch.StartNew();
+        while (stopwatch.Elapsed < window)
+        {
+            _lifetime.Token.ThrowIfCancellationRequested();
+
+            var state = session.Monitor.LatestState;
+            if (state is not null)
+            {
+                var elapsed = (DateTimeOffset.UtcNow - session.SwappedAt).TotalSeconds;
+                var expectedPosition = session.SwapPosition
+                    + (expected.Paused ? 0d : elapsed * expected.PlaybackRate);
+                var positionOk = Math.Abs(state.CurrentTime - expectedPosition) <= ProgressToleranceSeconds;
+                var playStateOk = expected.Paused ? state.Paused : !state.Paused;
+                if (positionOk && playStateOk)
+                {
+                    FinalizeSuccess(session);
+                    Log(
+                        $"verified handle {handle[..8]}: paused={state.Paused} "
+                        + $"currentTime={Format(state.CurrentTime)} expected={Format(expectedPosition)}");
+                    return true;
+                }
+            }
+
+            await Task.Delay(PollInterval);
+        }
+
+        Log($"verify failed for handle {handle[..8]}");
+        return false;
+    }
+
+    /// <inheritdoc />
+    public Task RollbackAsync(string oldTabId, string newHandle)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(oldTabId);
+
+        if (_disposed || !_sessions.TryGetValue(newHandle, out var session))
+        {
+            throw new InvalidOperationException($"Unknown prewarm handle '{newHandle}'.");
+        }
+
+        try
+        {
+            var adopted = ReferenceEquals(_tabs.GetController(oldTabId), session.Controller);
+            if (!session.Swapped && !adopted)
+            {
+                // The swap never happened. The old controller may already have been
+                // hidden by a partially executed swap, so bring it back before
+                // releasing the replacement.
+                _sessions.Remove(newHandle);
+                if (session.OldController is not null)
+                {
+                    session.OldController.IsVisible = true;
+                }
+
+                DisposeSession(session, disposeNew: true, disposeOld: false);
+                return Task.CompletedTask;
+            }
+
+            if (session.OldDisposed || session.OldController is null || session.OldMonitor is null)
+            {
+                // The pinned interface has no "old alive" query; throwing is the
+                // documented way to tell the orchestrator to cold restart.
+                throw new InvalidOperationException("Previous instance is already released; rollback is impossible.");
+            }
+
+            if (adopted)
+            {
+                session.Controller.IsVisible = false;
+                _tabs.AdoptController(oldTabId, session.OldController, session.OldMonitor);
+            }
+            else
+            {
+                // Swap hid the old controller but did not get as far as adopting the
+                // replacement: re-show the old instance in place.
+                session.OldController.IsVisible = true;
+            }
+
+            session.OldController = null;
+            session.OldMonitor = null;
+            session.Swapped = false;
+            _sessions.Remove(newHandle);
+            DisposeSession(session, disposeNew: true, disposeOld: false);
+            Log($"rolled back tab {oldTabId}");
+            return Task.CompletedTask;
+        }
+        finally
+        {
+            ClearRestart(oldTabId);
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task ColdRestartAsync(string tabId, PlayerState state)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(tabId);
+        ArgumentNullException.ThrowIfNull(state);
+        ThrowIfDisposed();
+
+        try
+        {
+            // Any handle still tracked for this tab belongs to the failed attempt;
+            // release its prewarm controller (a swapped one is also the tab's
+            // current controller, which DiscardTab below releases).
+            foreach (var pair in _sessions.ToArray())
+            {
+                if (!string.Equals(pair.Value.OldTabId, tabId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                _sessions.Remove(pair.Key);
+                DisposeSession(pair.Value, disposeNew: true, disposeOld: true);
+            }
+
+            if (_tabs.GetController(tabId) is not null
+                && !_tabs.DiscardTab(tabId, allowActive: true))
+            {
+                throw new InvalidOperationException($"Tab '{tabId}' could not release its controller.");
+            }
+
+            if (!await _tabs.RebuildTabAsync(tabId, scrollY: 0))
+            {
+                throw new InvalidOperationException($"Tab '{tabId}' could not be rebuilt.");
+            }
+
+            await RestoreColdPlaybackAsync(tabId, state);
+            Log($"cold restarted tab {tabId} at {Format(state.CurrentTime)}s");
+        }
+        finally
+        {
+            ClearRestart(tabId);
+        }
+    }
+
+    /// <inheritdoc />
+    public Task DisposeHandleAsync(string handle)
+    {
+        if (string.IsNullOrWhiteSpace(handle) || _disposed)
+        {
+            return Task.CompletedTask;
+        }
+
+        if (!_sessions.Remove(handle, out var session))
+        {
+            return Task.CompletedTask;
+        }
+
+        try
+        {
+            if (session.Swapped)
+            {
+                // Ownership of the replacement controller moved to TabManager; only
+                // leftovers from the old instance are still the service's.
+                DisposeLeftoverOld(session);
+            }
+            else
+            {
+                DisposeSession(session, disposeNew: true, disposeOld: false);
+            }
+        }
+        finally
+        {
+            ClearRestart(session.OldTabId);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        try
+        {
+            _lifetime.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already cancelled.
+        }
+
+        foreach (var session in _sessions.Values.ToArray())
+        {
+            DisposeSession(session, disposeNew: true, disposeOld: true);
+        }
+
+        _sessions.Clear();
+        _restartingTabs.Clear();
+        _pendingCaptureTabId = null;
+        _pendingCaptureState = null;
+    }
+
+    // ---- WebView2 helpers ------------------------------------------------
 
     /// <summary>
     /// Appends the time parameter to the captured page URL, preserving an existing
     /// query string and any fragment. Bilibili accepts <c>?t=&lt;seconds&gt;</c> on
-    /// video pages; whether it actually honors it is what M0-3 must observe.
+    /// video pages (M0-3 proved it takes effect there).
     /// </summary>
     internal static string AppendTimeParameter(string url, long seconds)
     {
@@ -207,78 +638,70 @@ public sealed class HotRestartService
         return $"{baseUrl}{separator}t={seconds.ToString(CultureInfo.InvariantCulture)}{fragment}";
     }
 
-    private static void PlaceController(CoreWebView2Controller controller, int x, int width, int height) =>
-        controller.Bounds = new DrawingRectangle(x, 0, width, height);
-
-    private async Task<ReadyOutcome> WaitForReadyAsync(
-        CoreWebView2 core,
-        MonitorScript monitor,
-        double targetTime,
-        Stopwatch stopwatch,
-        CancellationToken cancellationToken)
-    {
-        var seekAttempted = false;
-        DateTimeOffset? readySince = null;
-        var lastDescription = "尚未收到主视频状态";
-
-        while (stopwatch.Elapsed < ReadyTimeout)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            var state = monitor.LatestState;
-            if (state is not null)
-            {
-                lastDescription =
-                    $"readyState={monitor.LatestReadyState}, currentTime={Format(state.CurrentTime)}, "
-                    + $"target={Format(targetTime)}, buffered={Format(monitor.LatestBufferedEnd)}";
-
-                if (monitor.LatestReadyState >= ReadyStateHaveFutureData)
-                {
-                    readySince ??= DateTimeOffset.UtcNow;
-                    var delta = Math.Abs(state.CurrentTime - targetTime);
-                    if (delta <= ProgressToleranceSeconds)
-                    {
-                        return new ReadyOutcome(
-                            true,
-                            seekAttempted ? HotRestartPath.ScriptSeek : HotRestartPath.UrlTimestamp,
-                            lastDescription);
-                    }
-
-                    // The page is ready but at the wrong position. Give the site a
-                    // grace period to apply ?t= on its own, then seek explicitly and
-                    // remember that the URL path did not work.
-                    if (!seekAttempted && DateTimeOffset.UtcNow - readySince.Value >= UrlTimestampGrace)
-                    {
-                        Log($"?t= 未生效（{lastDescription}），改用加载后脚本 seek");
-                        seekAttempted = true;
-                        var seekResult = await core.ExecuteScriptAsync(BuildSeekScript(targetTime));
-                        Log($"script seek -> {seekResult}");
-                    }
-                }
-            }
-
-            await Task.Delay(PollInterval, cancellationToken);
-        }
-
-        return new ReadyOutcome(
-            false,
-            HotRestartPath.None,
-            $"预热超时 {Format(ReadyTimeout.TotalSeconds)}s：{lastDescription}");
-    }
-
     private async Task<string> RestorePlaybackAsync(CoreWebView2 core, PlayerState state)
     {
         try
         {
             var result = await core.ExecuteScriptAsync(BuildRestoreScript(state));
-            return $"rate/volume restore -> {result}";
+            return $"rate/volume/paused/fullscreen restore -> {result}";
         }
         catch (Exception ex)
         {
-            // Losing the site's rate/volume is annoying but must not abandon the
+            // Losing playback settings is annoying but must not abandon an
             // already-visible new instance and blank the tab.
-            return $"rate/volume restore failed: {ex.GetType().Name}: {ex.Message}";
+            return $"restore failed: {ex.GetType().Name}: {ex.Message}";
         }
+    }
+
+    /// <summary>
+    /// Restores position and playback after a cold rebuild: wait (bounded) for the
+    /// rebuilt page's main video to reach HAVE_FUTURE_DATA, seek to the captured
+    /// position, then apply rate/volume/muted/paused/fullscreen.
+    /// </summary>
+    private async Task RestoreColdPlaybackAsync(string tabId, PlayerState state)
+    {
+        var monitor = _tabs.GetMonitor(tabId);
+        if (monitor is null)
+        {
+            Log($"cold restore for tab {tabId} skipped: no monitor");
+            return;
+        }
+
+        var stopwatch = Stopwatch.StartNew();
+        while (stopwatch.Elapsed < ColdReadyTimeout)
+        {
+            _lifetime.Token.ThrowIfCancellationRequested();
+            if (monitor.LatestState is not null && monitor.LatestReadyState >= ReadyStateHaveFutureData)
+            {
+                break;
+            }
+
+            await Task.Delay(PollInterval);
+        }
+
+        var core = _tabs.GetCore(tabId);
+        if (core is null)
+        {
+            Log($"cold restore for tab {tabId} skipped: no core");
+            return;
+        }
+
+        var current = monitor.LatestState?.CurrentTime ?? 0d;
+        if (Math.Abs(current - state.CurrentTime) > ProgressToleranceSeconds)
+        {
+            try
+            {
+                var seekResult = await core.ExecuteScriptAsync(BuildSeekScript(state.CurrentTime));
+                Log($"cold seek to {Format(state.CurrentTime)}s -> {seekResult}");
+            }
+            catch (Exception ex)
+            {
+                Log($"cold seek failed: {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+
+        var detail = await RestorePlaybackAsync(core, state);
+        Log($"cold restore: {detail}");
     }
 
     private static string BuildSeekScript(double targetSeconds)
@@ -303,18 +726,37 @@ public sealed class HotRestartService
         var rate = state.PlaybackRate.ToString("R", CultureInfo.InvariantCulture);
         var volume = state.Volume.ToString("R", CultureInfo.InvariantCulture);
         var muted = state.Muted ? "true" : "false";
+        var paused = state.Paused ? "true" : "false";
+        var fullscreen = state.Fullscreen ? "true" : "false";
         return $$"""
             (() => {
                 try {
+                    // Minor (a): stop the prewarm mute loop before restoring audio state.
+                    window.__skiffPrewarmMute = false;
                     const video = (window.__skiff && typeof window.__skiff.mainVideo === 'function')
                         ? window.__skiff.mainVideo()
-                        : null;
+                        : document.querySelector('video');
                     if (!video) {
                         return 'no-video';
                     }
                     video.playbackRate = {{rate}};
                     video.volume = {{volume}};
                     video.muted = {{muted}};
+                    if ({{paused}}) {
+                        video.pause();
+                    } else {
+                        const playing = video.play();
+                        if (playing && typeof playing.catch === 'function') { playing.catch(() => {}); }
+                    }
+                    if ({{fullscreen}} && !document.fullscreenElement) {
+                        try {
+                            const request = document.documentElement.requestFullscreen();
+                            if (request && typeof request.catch === 'function') { request.catch(() => {}); }
+                        } catch (e) {
+                            // Programmatic fullscreen may be refused; the video
+                            // itself is still restored and playing.
+                        }
+                    }
                     return 'ok';
                 } catch (e) {
                     return 'error';
@@ -323,21 +765,86 @@ public sealed class HotRestartService
             """;
     }
 
-    private void DisposePrewarm(CoreWebView2Controller? prewarm, MonitorScript? monitor)
+    /// <summary>
+    /// True when the keyboard focus currently belongs to the browser area. Used to
+    /// decide whether the swap should move focus into the replacement view: if the
+    /// user was typing in the address bar, an automatic restart must not steal it.
+    /// </summary>
+    private bool IsKeyboardFocusInsideBrowser()
+    {
+        try
+        {
+            var hwnd = _tabs.Surface.BrowserHostHwnd;
+            var focus = GetFocus();
+            return hwnd != IntPtr.Zero && focus != IntPtr.Zero && IsChild(hwnd, focus);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private void FinalizeSuccess(PrewarmSession session)
+    {
+        if (!session.OldDisposed)
+        {
+            DisposeLeftoverOld(session);
+        }
+
+        session.OldController = null;
+        session.OldMonitor = null;
+        _sessions.Remove(session.Handle);
+    }
+
+    private void DisposeLeftoverOld(PrewarmSession session)
+    {
+        if (session.OldController is not null && TryCloseController(session.OldController))
+        {
+            session.OldDisposed = true;
+        }
+
+        DisposeMonitor(session.OldMonitor);
+        session.OldController = null;
+        session.OldMonitor = null;
+    }
+
+    private void DisposeSession(PrewarmSession session, bool disposeNew, bool disposeOld)
+    {
+        if (disposeNew)
+        {
+            TryCloseController(session.Controller);
+            DisposeMonitor(session.Monitor);
+        }
+
+        if (disposeOld)
+        {
+            DisposeLeftoverOld(session);
+        }
+    }
+
+    private void DisposePrewarmParts(MonitorScript? monitor, CoreWebView2Controller? controller)
     {
         DisposeMonitor(monitor);
-        if (prewarm is null)
+        TryCloseController(controller);
+    }
+
+    private bool TryCloseController(CoreWebView2Controller? controller)
+    {
+        if (controller is null)
         {
-            return;
+            return true;
         }
 
         try
         {
-            prewarm.Close();
+            controller.Close();
+            return true;
         }
         catch (Exception ex)
         {
-            Log($"prewarm close failed: {ex.GetType().Name}: {ex.Message}");
+            // A controller that is already gone needs no cleanup.
+            Log($"controller close failed: {ex.GetType().Name}: {ex.Message}");
+            return false;
         }
     }
 
@@ -354,24 +861,76 @@ public sealed class HotRestartService
         }
         catch (Exception ex)
         {
-            // Unsubscribing from a controller that is already gone is harmless;
-            // the controller is closed next anyway.
+            // Unsubscribing from a controller that is already gone is harmless.
             Log($"monitor dispose failed: {ex.GetType().Name}: {ex.Message}");
         }
     }
 
-    private HotRestartResult Fail(Stopwatch stopwatch, string detail)
+    private void ClearRestart(string? tabId)
     {
-        Log($"aborted after {Format(stopwatch.Elapsed.TotalSeconds)}s: {detail}");
-        return new HotRestartResult(false, HotRestartPath.None, stopwatch.Elapsed, detail, null, null);
+        if (tabId is not null)
+        {
+            _restartingTabs.Remove(tabId);
+        }
+
+        _pendingCaptureTabId = null;
+        _pendingCaptureState = null;
     }
 
-    private void Log(string message)
-    {
-        _log($"[restart {DateTime.Now:HH:mm:ss}] {message}");
-    }
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
+
+    private void Log(string message) => _log($"[restart {DateTime.Now:HH:mm:ss}] {message}");
 
     private static string Format(double value) => value.ToString("F1", CultureInfo.InvariantCulture);
 
-    private readonly record struct ReadyOutcome(bool Succeeded, HotRestartPath Path, string Detail);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetFocus();
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsChild(IntPtr hWndParent, IntPtr hWnd);
+
+    /// <summary>One prewarmed replacement instance and its rollback bookkeeping.</summary>
+    private sealed class PrewarmSession(
+        string handle,
+        string? oldTabId,
+        double targetTime,
+        CoreWebView2Controller controller,
+        MonitorScript monitor)
+    {
+        public string Handle { get; } = handle;
+
+        public string? OldTabId { get; set; } = oldTabId;
+
+        /// <summary>Floor of the captured position; the anchor readiness/verify use.</summary>
+        public double TargetTime { get; } = targetTime;
+
+        public CoreWebView2Controller Controller { get; } = controller;
+
+        public MonitorScript Monitor { get; } = monitor;
+
+        /// <summary>Resume path that put the prewarm at the target.</summary>
+        public HotRestartPath Path { get; set; } = HotRestartPath.None;
+
+        public bool Swapped { get; set; }
+
+        public DateTimeOffset SwappedAt { get; set; }
+
+        /// <summary>New-instance position when the swap completed; verify extrapolates from it.</summary>
+        public double SwapPosition { get; set; }
+
+        public CoreWebView2Controller? OldController { get; set; }
+
+        public MonitorScript? OldMonitor { get; set; }
+
+        public bool OldDisposed { get; set; }
+
+        /// <summary>
+        /// Captured state, used by the swap to restore rate/volume/muted/paused/
+        /// fullscreen. Assigned by <see cref="SwapAsync"/> from the orchestrator's
+        /// expected state is not available through the pinned signature, so it is
+        /// filled at capture time by <see cref="CaptureAsync"/> instead.
+        /// </summary>
+        public PlayerState ExpectedState { get; set; } = null!;
+    }
 }
