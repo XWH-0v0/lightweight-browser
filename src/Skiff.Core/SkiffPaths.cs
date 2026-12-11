@@ -27,4 +27,11 @@ public static class SkiffPaths
     /// also kept outside the WebView2-owned UDF.
     /// </summary>
     public static string BookmarksPath { get; } = Path.Combine(SkiffRoot, "bookmarks.json");
+
+    /// <summary>
+    /// User-editable settings (see <see cref="Settings.SkiffSettings"/>), read at
+    /// startup and re-read by the lifecycle engine when the file changes. Kept
+    /// outside the WebView2-owned UDF like the session and bookmark files.
+    /// </summary>
+    public static string SettingsPath { get; } = Path.Combine(SkiffRoot, "settings.json");
 }

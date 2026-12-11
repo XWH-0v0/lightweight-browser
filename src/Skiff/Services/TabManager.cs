@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using Microsoft.Web.WebView2.Core;
 using DrawingRectangle = System.Drawing.Rectangle;
 
@@ -28,6 +29,10 @@ public record TabRecord(string TabId, string Url, bool IsPinned);
 /// unknown tab id is a no-op (closing is idempotent).</item>
 /// <item><see cref="ActivateTab"/> only swaps controller visibility and focus —
 /// no page is reloaded. An unknown tab id throws <see cref="ArgumentException"/>.</item>
+/// <item><see cref="DiscardTab"/> and <see cref="RebuildTabAsync"/> are the
+/// minimal lifecycle additions (Task 9 R20): a discarded tab keeps its entry and
+/// URL but loses its controller; rebuild creates a fresh controller from the same
+/// shared environment, navigates the stored URL and restores the captured scroll.</item>
 /// <item><see cref="TabsChanged"/> fires on create/close/activate/URL/title
 /// changes and drives both the tab-strip refresh and the debounced session save.</item>
 /// </list>
@@ -205,6 +210,194 @@ public sealed class TabManager : IDisposable
     public MonitorScript? GetMonitor(string tabId) => Find(tabId)?.Monitor;
 
     /// <summary>
+    /// Releases the tab's controller/monitor while keeping its tab entry (URL,
+    /// title, pinned flag) for a later <see cref="RebuildTabAsync"/>. This is the
+    /// lifecycle engine's <see cref="Core.Lifecycle.TabLifecycleState.Discarded"/>
+    /// action: the renderer/workers/JS heap die with the controller, but the
+    /// user still sees the tab. The active tab is never discarded (returns
+    /// <c>false</c>); an unknown or already-discarded tab is a no-op.
+    /// </summary>
+    public bool DiscardTab(string tabId)
+    {
+        ThrowIfDisposed();
+
+        var entry = Find(tabId);
+        if (entry is null || entry.Controller is null)
+        {
+            return false;
+        }
+
+        if (IsActive(entry))
+        {
+            // Lifecycle policy never demotes the active tab; refuse defensively.
+            Log($"tab {tabId} discard refused: tab is active");
+            return false;
+        }
+
+        DisposeEntry(entry);
+        entry.Discarded = true;
+        Log($"tab {tabId} discarded: controller released, entry kept ({entry.Record.Url})");
+        TabsChanged?.Invoke();
+        return true;
+    }
+
+    /// <summary>
+    /// Rebuilds a discarded tab's controller and navigates it back to its stored
+    /// URL, optionally restoring <paramref name="scrollY"/> once the page has
+    /// loaded. The controller is created on <see cref="TabManager.BlankUrl"/>
+    /// first so the monitor probe is installed before the real navigation and
+    /// the scroll restore handler cannot miss the load event.
+    /// Returns <c>true</c> when the controller was rebuilt and navigation
+    /// started; on failure the tab stays discarded so the next activation tick
+    /// can retry.
+    /// </summary>
+    public async Task<bool> RebuildTabAsync(string tabId, int scrollY)
+    {
+        ThrowIfDisposed();
+
+        var entry = RequireEntry(tabId);
+        if (entry.Controller is not null)
+        {
+            return true;
+        }
+
+        CoreWebView2Controller? controller = null;
+        MonitorScript? monitor = null;
+        try
+        {
+            controller = await WebView2Host.CreateControllerAsync(_surface.BrowserHostHwnd, BlankUrl);
+            if (entry.Closed || _disposed)
+            {
+                CloseController(controller);
+                return false;
+            }
+
+            var core = controller.CoreWebView2
+                ?? throw new InvalidOperationException("WebView2 controller has no CoreWebView2 instance.");
+            monitor = new MonitorScript(core);
+            await monitor.InstallAsync();
+            if (entry.Closed || _disposed)
+            {
+                monitor.Dispose();
+                CloseController(controller);
+                return false;
+            }
+
+            entry.Controller = controller;
+            entry.Monitor = monitor;
+            entry.Discarded = false;
+            AttachControllerEvents(entry, controller);
+            ApplyGeometry(controller);
+            if (IsActive(entry))
+            {
+                // Same rule as initial tab creation: do not steal keyboard focus
+                // from the address bar while an offscreen load is in flight.
+                ShowController(entry, moveFocus: false);
+            }
+            else
+            {
+                controller.IsVisible = false;
+            }
+
+            if (scrollY > 0)
+            {
+                ScheduleScrollRestore(core, scrollY);
+            }
+
+            core.Navigate(entry.Record.Url);
+            Log($"tab {tabId} rebuilt: {entry.Record.Url} (scrollY={scrollY})");
+            TabsChanged?.Invoke();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log($"tab {tabId} rebuild failed: {ex.GetType().Name}: {ex.Message}");
+            if (monitor is not null)
+            {
+                try
+                {
+                    monitor.Dispose();
+                }
+                catch (Exception monitorEx)
+                {
+                    Log($"tab {tabId} rebuild monitor dispose failed: {monitorEx.Message}");
+                }
+            }
+
+            CloseController(controller);
+            if (!entry.Closed && !_disposed)
+            {
+                entry.Controller = null;
+                entry.Monitor = null;
+                entry.Discarded = true;
+                entry.Title = "重建失败";
+                TabsChanged?.Invoke();
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// One-shot post-load scroll restore for a rebuilt tab. The controller was
+    /// created on <see cref="BlankUrl"/> before the real navigation, so the first
+    /// completion event can belong to that throwaway document; the target
+    /// navigation is identified by id and only its completion restores scroll.
+    /// Best effort: a page that blocks script or navigates away simply keeps its
+    /// own scroll.
+    /// </summary>
+    private void ScheduleScrollRestore(CoreWebView2 core, int scrollY)
+    {
+        ulong targetNavigationId = 0;
+        var targetStarted = false;
+
+        void OnStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
+        {
+            if (string.Equals(e.Uri, BlankUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            targetStarted = true;
+            targetNavigationId = e.NavigationId;
+        }
+
+        void OnCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
+        {
+            if (!targetStarted || e.NavigationId != targetNavigationId)
+            {
+                return;
+            }
+
+            core.NavigationStarting -= OnStarting;
+            core.NavigationCompleted -= OnCompleted;
+            if (!e.IsSuccess)
+            {
+                return;
+            }
+
+            _ = RestoreScrollAsync(core, scrollY);
+        }
+
+        core.NavigationStarting += OnStarting;
+        core.NavigationCompleted += OnCompleted;
+    }
+
+    private async Task RestoreScrollAsync(CoreWebView2 core, int scrollY)
+    {
+        try
+        {
+            await core.ExecuteScriptAsync(
+                $"window.scrollTo(0, {scrollY.ToString(CultureInfo.InvariantCulture)});");
+        }
+        catch (Exception ex)
+        {
+            // A page that is already gone or blocks script needs no retry.
+            Log($"scroll restore failed: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
     /// Display title of the tab (page title, falling back to its URL); empty for
     /// an unknown tab id.
     /// </summary>
@@ -224,6 +417,7 @@ public sealed class TabManager : IDisposable
         var entry = RequireEntry(tabId);
         entry.Controller = controller;
         entry.Monitor = monitor;
+        entry.Discarded = false;
         AttachControllerEvents(entry, controller);
         entry.Title = TitleFrom(controller.CoreWebView2!, entry.Record.Url);
         ApplyGeometry(controller);
@@ -535,6 +729,9 @@ public sealed class TabManager : IDisposable
         public CoreWebView2Controller? Controller { get; set; }
 
         public MonitorScript? Monitor { get; set; }
+
+        /// <summary>True while the controller was released by <see cref="DiscardTab"/>.</summary>
+        public bool Discarded { get; set; }
 
         public bool Closed { get; set; }
     }

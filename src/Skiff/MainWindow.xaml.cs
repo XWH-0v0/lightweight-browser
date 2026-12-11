@@ -56,6 +56,7 @@ public partial class MainWindow : Window
     private DispatcherTimer? _sessionSaveTimer;
     private bool _samplingMemory;
     private TabManager? _tabs;
+    private LifecycleEngine? _lifecycle;
     private HotRestartService? _hotRestart;
     private bool _restarting;
     private string? _renderedActiveTabId;
@@ -107,6 +108,11 @@ public partial class MainWindow : Window
 
             _processAccounting = new ProcessAccounting(_environment);
             _hotRestart = new HotRestartService(_environment, ShowRestartStatus);
+
+            // Lifecycle ticks on the same 10s timer as the memory sampler
+            // (StartMemorySampling). It is created after session restore so the
+            // first tick already sees every restored tab.
+            _lifecycle = new LifecycleEngine(_tabs, OnLifecycleLog);
             HotRestartButton.IsEnabled = true;
             StartMemorySampling();
         }
@@ -131,6 +137,7 @@ public partial class MainWindow : Window
         _closing = true;
         _sessionSaveTimer?.Stop();
         _memoryTimer?.Stop();
+        _lifecycle?.Dispose();
 
         // Persist the final tab list (including an empty one) and release every
         // controller so the shared WebView2 browser process can shut down.
@@ -144,6 +151,43 @@ public partial class MainWindow : Window
         {
             // Host teardown is best effort; the window close continues regardless.
             Debug.WriteLine($"[shell] browser host dispose failed: {ex}");
+        }
+    }
+
+    /// <summary>
+    /// R19: the SDK recommends hiding the WebView while the window is minimized
+    /// (Chromium then throttles work and can purge caches) and showing it again
+    /// when restored. Only the active tab's controller is touched; hidden-tab
+    /// visibility stays owned by <see cref="TabManager"/>.
+    /// </summary>
+    private void Window_StateChanged(object? sender, EventArgs e)
+    {
+        var tabs = _tabs;
+        if (tabs?.ActiveTab is not { } active)
+        {
+            return;
+        }
+
+        var controller = tabs.GetController(active.TabId);
+        if (controller is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (WindowState == WindowState.Minimized)
+            {
+                controller.IsVisible = false;
+            }
+            else if (WindowState is WindowState.Normal or WindowState.Maximized)
+            {
+                controller.IsVisible = true;
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[shell] window state visibility update failed: {ex}");
         }
     }
 
@@ -752,6 +796,8 @@ public partial class MainWindow : Window
 
     private void OnTabManagerLog(string message) => Debug.WriteLine(message);
 
+    private void OnLifecycleLog(string message) => Debug.WriteLine(message);
+
     // ---- memory HUD (unchanged from M0: active-tab attribution) --------
 
     /// <summary>
@@ -766,10 +812,20 @@ public partial class MainWindow : Window
         _memoryTimer = new DispatcherTimer { Interval = MemorySampleInterval };
         _memoryTimer.Tick += MemoryTimer_Tick;
         _memoryTimer.Start();
-        _ = SampleMemoryAsync();
+        _ = SampleAndTickAsync();
     }
 
-    private async void MemoryTimer_Tick(object? sender, EventArgs e) => await SampleMemoryAsync();
+    private async void MemoryTimer_Tick(object? sender, EventArgs e) => await SampleAndTickAsync();
+
+    /// <summary>
+    /// One 10s pass shared by both M1 loops: sample the process memory HUD,
+    /// then let the lifecycle engine observe every tab.
+    /// </summary>
+    private async Task SampleAndTickAsync()
+    {
+        await SampleMemoryAsync();
+        _lifecycle?.Tick();
+    }
 
     private async Task SampleMemoryAsync()
     {

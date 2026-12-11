@@ -1,12 +1,22 @@
-// Skiff page monitor v0 (M0-3).
+// Skiff page monitor v1 (M0-3 / M1 lifecycle).
 // Injected once per document by CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync
 // (see src/Skiff/Services/MonitorScript.cs).
 //
-// Contract: every second, when the page has a "main" video, post one WebMessage:
-//   { type: "player", url, currentTime, playbackRate, volume, muted, fullscreen,
-//     partIndex, qualityLabel, readyState, bufferedEnd }
-// No main video -> send nothing. MonitorScript clears its cache on navigation, so
-// "no message" is what a non-video page or a Bilibili player rewrite looks like.
+// Contract, once per second:
+//   - player (only while the page has a "main" video):
+//       { type: "player", url, currentTime, playbackRate, volume, muted, fullscreen,
+//         partIndex, qualityLabel, readyState, bufferedEnd }
+//     No main video -> no player message. MonitorScript clears its cache on
+//     navigation, so "no message" is what a non-video page or a player rewrite
+//     looks like.
+//   - form (only when the value changed, throttled to the same 1s cadence):
+//       { type: "form", hasInput: bool }
+//     true while any editable element (text-like input, textarea, explicitly
+//     contenteditable element) holds a non-empty value; false once cleared.
+//   - capture (only when the value changed, same cadence):
+//       { type: "capture", active: bool }
+//     true while a MediaStream obtained through navigator.mediaDevices.getUserMedia
+//     still has a live track.
 //
 // Main-video selection (second-review revision): a known main-player selector wins;
 // otherwise the video with the largest rendered area wins, with small rendered
@@ -128,14 +138,24 @@
             return !!(document.fullscreenElement || document.webkitFullscreenElement);
         }
 
-        function report() {
+        function postMessage(message) {
+            try {
+                if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+                    window.chrome.webview.postMessage(message);
+                }
+            } catch (e) {
+                // Never let reporting break the page it observes.
+            }
+        }
+
+        function reportPlayer() {
             try {
                 const video = selectMainVideo();
                 if (!video) {
                     return;
                 }
 
-                const message = {
+                postMessage({
                     type: 'player',
                     url: window.location.href,
                     currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0,
@@ -147,13 +167,167 @@
                     qualityLabel: readQualityLabel(),
                     readyState: video.readyState,
                     bufferedEnd: readBufferedEnd(video)
-                };
-
-                if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
-                    window.chrome.webview.postMessage(message);
-                }
+                });
             } catch (e) {
                 // Never let the probe break the page it observes.
+            }
+        }
+
+        // ---- form signal -------------------------------------------------
+        // A tab with a half-filled form must not be demoted, so the shell needs
+        // to know whether any editable element still holds a value. The scan is
+        // event-driven for responsiveness and repeated once per second so
+        // programmatic/autofill changes that fire no input event are still seen.
+        const EDITABLE_SELECTOR =
+            'input, textarea, [contenteditable=""], [contenteditable="true"], '
+            + '[contenteditable="plaintext-only"]';
+
+        // Types whose value is not user-authored text; a page full of checkboxes
+        // must not count as "form input in progress".
+        const NON_TEXT_INPUT_TYPES = [
+            'button', 'checkbox', 'color', 'file', 'hidden', 'image',
+            'radio', 'range', 'reset', 'submit'
+        ];
+
+        function isEditable(element) {
+            if (!element) {
+                return false;
+            }
+
+            const tag = element.tagName;
+            if (tag === 'INPUT') {
+                const type = (element.getAttribute('type') || 'text').toLowerCase();
+                if (NON_TEXT_INPUT_TYPES.indexOf(type) >= 0) {
+                    return false;
+                }
+                return !element.disabled && !element.readOnly;
+            }
+
+            if (tag === 'TEXTAREA') {
+                return !element.disabled && !element.readOnly;
+            }
+
+            return element.isContentEditable === true;
+        }
+
+        function hasNonEmptyValue(element) {
+            if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') {
+                return typeof element.value === 'string' && element.value.length > 0;
+            }
+
+            // Contenteditable elements have no value property; browsers leave a
+            // stray <br> behind after clearing, hence the trim.
+            return (element.textContent || '').trim().length > 0;
+        }
+
+        function scanFormInput() {
+            try {
+                const elements = document.querySelectorAll(EDITABLE_SELECTOR);
+                for (let i = 0; i < elements.length; i++) {
+                    const element = elements[i];
+                    if (isEditable(element) && hasNonEmptyValue(element)) {
+                        return true;
+                    }
+                }
+            } catch (e) {
+                // A hostile page must not break the probe.
+            }
+
+            return false;
+        }
+
+        let formHasInput = false;
+        let formDirty = true;
+
+        function refreshFormSignal() {
+            const value = scanFormInput();
+            if (value !== formHasInput) {
+                formHasInput = value;
+                formDirty = true;
+            }
+        }
+
+        function onFormEvent() {
+            refreshFormSignal();
+        }
+
+        try {
+            document.addEventListener('focusin', onFormEvent, true);
+            document.addEventListener('focusout', onFormEvent, true);
+            document.addEventListener('input', onFormEvent, true);
+            document.addEventListener('change', onFormEvent, true);
+        } catch (e) {
+            // Best effort; the periodic scan still works without listeners.
+        }
+
+        // ---- capture signal ----------------------------------------------
+        // Hook getUserMedia so an active camera/mic/screen capture exempts the
+        // tab. Live track state is re-read every tick, which also catches
+        // MediaStreamTrack.stop() (it does not fire an "ended" event).
+        const captureStreams = [];
+        let captureActive = false;
+        let captureDirty = true;
+
+        function hasLiveCapture() {
+            for (let i = 0; i < captureStreams.length; i++) {
+                try {
+                    const tracks = captureStreams[i].getTracks();
+                    for (let j = 0; j < tracks.length; j++) {
+                        if (tracks[j].readyState === 'live') {
+                            return true;
+                        }
+                    }
+                } catch (e) {
+                    // Ignore a stream whose tracks disappeared.
+                }
+            }
+
+            return false;
+        }
+
+        function refreshCaptureSignal() {
+            const value = hasLiveCapture();
+            if (value !== captureActive) {
+                captureActive = value;
+                captureDirty = true;
+            }
+        }
+
+        try {
+            const mediaDevices = navigator.mediaDevices;
+            if (mediaDevices && typeof mediaDevices.getUserMedia === 'function') {
+                const originalGetUserMedia = mediaDevices.getUserMedia.bind(mediaDevices);
+                mediaDevices.getUserMedia = function (constraints) {
+                    const pending = originalGetUserMedia(constraints);
+                    try {
+                        pending.then(function (stream) {
+                            captureStreams.push(stream);
+                            refreshCaptureSignal();
+                        }, function () {
+                            // A denied/failed request is not a capture.
+                        });
+                    } catch (e) {
+                        // Ignore instrumentation failures.
+                    }
+                    return pending;
+                };
+            }
+        } catch (e) {
+            // getUserMedia may be missing (insecure origin) or non-writable.
+        }
+
+        function reportSignals() {
+            refreshFormSignal();
+            refreshCaptureSignal();
+
+            if (formDirty) {
+                formDirty = false;
+                postMessage({ type: 'form', hasInput: formHasInput });
+            }
+
+            if (captureDirty) {
+                captureDirty = false;
+                postMessage({ type: 'capture', active: captureActive });
             }
         }
 
@@ -175,8 +349,13 @@
             }
         };
 
-        report();
-        window.setInterval(report, 1000);
+        function tick() {
+            reportPlayer();
+            reportSignals();
+        }
+
+        tick();
+        window.setInterval(tick, 1000);
     } catch (e) {
         // Monitoring is best-effort; never break the host page.
     }

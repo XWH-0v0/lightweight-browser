@@ -30,6 +30,16 @@ public class SkiffPathsTests
     }
 
     [Fact]
+    public void SettingsPath_Is_LocalAppData_Skiff_Settings_Json()
+    {
+        var expected = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Skiff",
+            "settings.json");
+        Assert.Equal(expected, SkiffPaths.SettingsPath);
+    }
+
+    [Fact]
     public void SessionAndBookmark_Files_Live_Next_To_But_Outside_The_Udf()
     {
         var skiffRoot = Path.Combine(

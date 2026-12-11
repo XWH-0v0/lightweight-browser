@@ -9,10 +9,11 @@ namespace Skiff.Services;
 /// <summary>
 /// Owns the page-side monitor probe for one WebView2 controller: injects
 /// <c>Assets/monitor.js</c> into every document created in that controller and
-/// turns the resulting <c>{ "type": "player", ... }</c> WebMessages into the
-/// latest <see cref="PlayerState"/> plus the readiness numbers the hot-restart
-/// prototype waits on. Unknown message types (form/capture/longtask belong to
-/// later tasks) are tolerated and ignored.
+/// turns the resulting WebMessages into the latest <see cref="PlayerState"/>
+/// plus the readiness numbers the hot-restart prototype waits on, and into the
+/// lifecycle-exemption signals <see cref="HasFormInput"/> /
+/// <see cref="IsCapturing"/>. Unknown message types (e.g. a future longtask
+/// probe) are tolerated and ignored.
 /// </summary>
 public sealed class MonitorScript : IDisposable
 {
@@ -48,6 +49,20 @@ public sealed class MonitorScript : IDisposable
     public double LatestBufferedEnd { get; private set; }
 
     /// <summary>
+    /// <c>true</c> when the current document reported a non-empty value in any
+    /// editable element (monitor.js <c>{ "type": "form" }</c>). Cleared on
+    /// navigation; a document that never reports form states reads as false.
+    /// </summary>
+    public bool HasFormInput { get; private set; }
+
+    /// <summary>
+    /// <c>true</c> while a getUserMedia stream of the current document still has
+    /// a live track (monitor.js <c>{ "type": "capture" }</c>). Cleared on
+    /// navigation; a document that never reports capture states reads as false.
+    /// </summary>
+    public bool IsCapturing { get; private set; }
+
+    /// <summary>
     /// Registers the document-created script and starts listening for messages.
     /// Must be called on the UI thread that owns the controller.
     /// </summary>
@@ -79,10 +94,12 @@ public sealed class MonitorScript : IDisposable
     private void Core_NavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
     {
         // The outgoing document's last state must not leak into the next page; the
-        // probe reports again once the new document has a main video.
+        // probe reports again once the new document has a main video/form/capture.
         LatestState = null;
         LatestReadyState = 0;
         LatestBufferedEnd = 0;
+        HasFormInput = false;
+        IsCapturing = false;
     }
 
     private void Core_WebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
@@ -99,28 +116,46 @@ public sealed class MonitorScript : IDisposable
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object
                 || !root.TryGetProperty("type", out var typeElement)
-                || typeElement.ValueKind != JsonValueKind.String
-                || typeElement.GetString() != "player")
+                || typeElement.ValueKind != JsonValueKind.String)
             {
                 return;
             }
 
-            var state = PlayerState.Parse(json);
-            if (state is null)
+            switch (typeElement.GetString())
             {
-                Debug.WriteLine("[monitor] ignored malformed player message");
-                return;
+                case "player":
+                    ReadPlayer(json, root);
+                    break;
+                case "form":
+                    HasFormInput = ReadBoolean(root, "hasInput");
+                    break;
+                case "capture":
+                    IsCapturing = ReadBoolean(root, "active");
+                    break;
+                default:
+                    // Unknown/future message types are tolerated and ignored.
+                    break;
             }
-
-            LatestState = state;
-            LatestReadyState = ReadInt32(root, "readyState");
-            LatestBufferedEnd = ReadDouble(root, "bufferedEnd");
         }
         catch (Exception ex)
         {
             // A malformed or hostile message must not break the browser shell.
             Debug.WriteLine($"[monitor] message handling failed: {ex.GetType().Name}: {ex.Message}");
         }
+    }
+
+    private void ReadPlayer(string json, JsonElement root)
+    {
+        var state = PlayerState.Parse(json);
+        if (state is null)
+        {
+            Debug.WriteLine("[monitor] ignored malformed player message");
+            return;
+        }
+
+        LatestState = state;
+        LatestReadyState = ReadInt32(root, "readyState");
+        LatestBufferedEnd = ReadDouble(root, "bufferedEnd");
     }
 
     private static int ReadInt32(JsonElement root, string name) =>
@@ -137,6 +172,11 @@ public sealed class MonitorScript : IDisposable
         && double.IsFinite(value)
             ? value
             : 0;
+
+    private static bool ReadBoolean(JsonElement root, string name) =>
+        root.TryGetProperty(name, out var element)
+        && element.ValueKind is JsonValueKind.True or JsonValueKind.False
+        && element.GetBoolean();
 
     private static string LoadScript()
     {
