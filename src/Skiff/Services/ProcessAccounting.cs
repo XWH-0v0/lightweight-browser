@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Management;
 using System.Runtime.InteropServices;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Win32.SafeHandles;
@@ -30,7 +33,10 @@ public interface IProcessAccounting
 /// Process accounting backed by the WebView2 process-info API
 /// (<see cref="CoreWebView2Environment.GetProcessExtendedInfosAsync"/>), whose
 /// extended infos carry the renderer → frame association, and by
-/// <c>GetProcessMemoryInfo</c> for per-process private bytes.
+/// <c>GetProcessMemoryInfo</c> for per-process private bytes. When that API is
+/// unavailable (an Evergreen runtime older than the SDK) the snapshot falls back
+/// to enumerating the WebView2 browser process's child processes and classifying
+/// them by their <c>--type=</c> command-line switch.
 /// </summary>
 public sealed class ProcessAccounting : IProcessAccounting
 {
@@ -52,6 +58,24 @@ public sealed class ProcessAccounting : IProcessAccounting
     public IReadOnlyDictionary<string, IReadOnlyList<int>> FrameMap => _frameMap;
 
     public async Task<IReadOnlyList<ProcessSample>> SampleAsync()
+    {
+        try
+        {
+            return await SampleFromWebView2Async().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // Older Evergreen runtimes may not implement the process-info API
+            // (or the call may fail for this environment); the spec's fallback is
+            // child-process enumeration plus command-line type classification.
+            Debug.WriteLine(
+                $"[mem] WebView2 process-info API unavailable ({ex.GetType().Name}: {ex.Message}); "
+                + "falling back to process-tree enumeration.");
+            return SampleFromProcessTree();
+        }
+    }
+
+    private async Task<IReadOnlyList<ProcessSample>> SampleFromWebView2Async()
     {
         var extendedInfos = await _environment.GetProcessExtendedInfosAsync().ConfigureAwait(false);
         var at = DateTimeOffset.Now;
@@ -78,6 +102,108 @@ public sealed class ProcessAccounting : IProcessAccounting
 
         _frameMap = new Dictionary<string, IReadOnlyList<int>> { [MainTabId] = rendererPids };
         return samples;
+    }
+
+    /// <summary>
+    /// Fallback for runtimes without <c>GetProcessExtendedInfosAsync</c>: the
+    /// browser process is the <c>msedgewebview2.exe</c> process whose parent is
+    /// Skiff itself; its direct children are classified by the Chromium
+    /// <c>--type=</c> switch. Without frame association every renderer child is
+    /// attributed to the single M0 tab.
+    /// </summary>
+    private IReadOnlyList<ProcessSample> SampleFromProcessTree()
+    {
+        var at = DateTimeOffset.Now;
+        var samples = new List<ProcessSample>();
+        var rendererPids = new List<int>();
+
+        var webView2Processes = QueryWebView2Processes();
+        var browserPid = 0;
+        foreach (var process in webView2Processes)
+        {
+            if (process.ParentPid == Environment.ProcessId)
+            {
+                browserPid = process.Pid;
+                break;
+            }
+        }
+
+        if (browserPid != 0)
+        {
+            foreach (var process in webView2Processes)
+            {
+                ProcessKind kind;
+                if (process.Pid == browserPid)
+                {
+                    kind = ProcessKind.Browser;
+                }
+                else if (process.ParentPid == browserPid)
+                {
+                    kind = ClassifyByCommandLine(process.CommandLine);
+                    if (kind == ProcessKind.Renderer)
+                    {
+                        rendererPids.Add(process.Pid);
+                    }
+                }
+                else
+                {
+                    continue;
+                }
+
+                if (TryReadPrivateBytes(process.Pid, out var privateBytes))
+                {
+                    samples.Add(new ProcessSample(process.Pid, kind, privateBytes, at));
+                }
+            }
+        }
+
+        _frameMap = new Dictionary<string, IReadOnlyList<int>> { [MainTabId] = rendererPids };
+        return samples;
+    }
+
+    private static List<(int Pid, int ParentPid, string CommandLine)> QueryWebView2Processes()
+    {
+        const string query =
+            "SELECT ProcessId, ParentProcessId, CommandLine FROM Win32_Process WHERE Name = 'msedgewebview2.exe'";
+        var processes = new List<(int Pid, int ParentPid, string CommandLine)>();
+        using var searcher = new ManagementObjectSearcher(query);
+        using var results = searcher.Get();
+        foreach (ManagementBaseObject result in results)
+        {
+            try
+            {
+                processes.Add((
+                    Convert.ToInt32(result["ProcessId"], CultureInfo.InvariantCulture),
+                    Convert.ToInt32(result["ParentProcessId"], CultureInfo.InvariantCulture),
+                    result["CommandLine"] as string ?? string.Empty));
+            }
+            finally
+            {
+                result.Dispose();
+            }
+        }
+
+        return processes;
+    }
+
+    private static ProcessKind ClassifyByCommandLine(string commandLine)
+    {
+        if (commandLine.Contains("--type=renderer", StringComparison.OrdinalIgnoreCase))
+        {
+            return ProcessKind.Renderer;
+        }
+
+        if (commandLine.Contains("--type=gpu-process", StringComparison.OrdinalIgnoreCase))
+        {
+            return ProcessKind.Gpu;
+        }
+
+        if (commandLine.Contains("--type=utility", StringComparison.OrdinalIgnoreCase))
+        {
+            return ProcessKind.Utility;
+        }
+
+        return ProcessKind.Other;
     }
 
     private static ProcessKind MapKind(CoreWebView2ProcessKind kind) => kind switch
