@@ -26,5 +26,7 @@
 
 ## 开放项（携带 Task 11/14）
 
-- 多标签场景发声豁免不一致：SKIFF_LIFECYCLE_TRACE 追因（round 2 进行中）；若确认引擎缺陷则修复后复测。
+- ~~多标签场景发声豁免不一致~~ **已解决（round 3，40973a5）**：根因=隐藏 controller 的 CoreWebView2.IsDocumentPlayingAudio 恒 false；修复=monitor player 信号（paused=false∧muted=false∧volume>0）OR core 信号（Core 纯 helper Audibility + 10 Facts）。复验（skiff-m1e，trace3）：3 标签场景 video hidden+40/50s 存活，playerAudible=True，无 Frozen/Discard ✓。
+- 残留语义（Minor 携带）：发声信号到达前已降到的 Low 不被豁免回升（豁免=保持 current）；发声 tab 理想应回 Active。Task 11/14 议。
 - 表单豁免、Low/Frozen 中间态、minimize IsVisible：Task 14 验收补测。
+- round 3 实现者关注：video 元素移除未导航时 LatestState 可能 stale→过度豁免；隐藏页定时器节流延迟 paused=true 上报；audio-only 页面未覆盖。
