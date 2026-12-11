@@ -11,8 +11,9 @@ namespace Skiff.Services;
 /// <summary>
 /// Per-core request interception for the shared WebView2 environment. Every
 /// controller (new tab, rebuilt tab and hot-restart prewarm) gets one
-/// <c>WebResourceRequested</c> filter for all resources and all contexts; a
-/// matching request is answered with an empty <c>403 Blocked</c> response when
+/// <c>WebResourceRequested</c> filter for all resources, all contexts and all
+/// request sources (documents/iframes included); a matching request is answered
+/// with an empty <c>403 Blocked</c> response when
 /// <see cref="SkiffSettings.BlocklistEnabled"/> is on.
 /// </summary>
 /// <remarks>
@@ -96,7 +97,14 @@ public sealed class RequestBlocker
             return;
         }
 
-        core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+        // R22: use the 3-arg overload. The SDK documents the 2-arg overload as
+        // deprecated and not behaving as expected for iframe requests, and
+        // news-site ads are commonly iframe documents. SourceKinds.All also
+        // covers service/shared-worker requests.
+        core.AddWebResourceRequestedFilter(
+            "*",
+            CoreWebView2WebResourceContext.All,
+            CoreWebView2WebResourceRequestSourceKinds.All);
         core.WebResourceRequested += (_, args) => OnWebResourceRequested(core, tabId, args);
         _installed.Add(core, new object());
         _log($"[blocker {DateTime.Now:HH:mm:ss}] installed on tab {tabId} (enabled={_settings.BlocklistEnabled})");
