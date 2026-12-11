@@ -260,30 +260,51 @@ public sealed class HotRestartService : IRestartServices, IDisposable
             // offscreen child is clipped by the browser surface, so Tab traversal
             // and keyboard focus cannot land on the prewarmed page.
 
-            var core = controller.CoreWebView2
+            // Review round 1 / Important 1: register the session immediately after
+            // controller creation and before the next await. Window_Closing may run
+            // during monitor install / script registration; from this point Dispose
+            // always finds the controller in _sessions and releases it instead of
+            // orphaning the renderer. The continuation re-checks the lifetime token
+            // after every await so it can never re-register after Dispose cleared.
+            var session = new PrewarmSession(handle, tabId, targetTime, controller)
+            {
+                ExpectedState = expectedState,
+            };
+            _sessions[handle] = session;
+            controller = null; // ownership moved to the tracked session
+
+            var core = session.Controller.CoreWebView2
                 ?? throw new InvalidOperationException("预热 WebView 未初始化 CoreWebView2。");
             monitor = new MonitorScript(core);
+            session.Monitor = monitor;
             await monitor.InstallAsync();
+            linked.Token.ThrowIfCancellationRequested();
 
             // Minor (a): mute/force-play the main video before the real navigation
             // so the prewarm window cannot play audio over the old page.
             await core.AddScriptToExecuteOnDocumentCreatedAsync(PrewarmMuteScript);
+            linked.Token.ThrowIfCancellationRequested();
 
             var targetUrl = AppendTimeParameter(url, (long)targetTime);
             Log($"prewarm {handle[..8]} navigate {targetUrl}");
             core.Navigate(targetUrl);
-
-            _sessions[handle] = new PrewarmSession(handle, tabId, targetTime, controller, monitor)
-            {
-                ExpectedState = expectedState,
-            };
-            controller = null; // ownership moved to the session
-            monitor = null;
             return handle;
         }
         catch (Exception ex)
         {
-            DisposePrewarmParts(monitor, controller);
+            // If Dispose raced one of the awaits it already removed and released the
+            // session; the local monitor/controller references cover the
+            // pre-registration window and a monitor whose InstallAsync completed
+            // after that Dispose.
+            if (_sessions.Remove(handle, out var registered))
+            {
+                DisposeSession(registered, disposeNew: true, disposeOld: false);
+            }
+            else
+            {
+                DisposePrewarmParts(monitor, controller);
+            }
+
             ClearRestart(tabId);
             Log($"prewarm {handle[..8]} failed: {ex.GetType().Name}: {ex.Message}");
             throw;
@@ -308,6 +329,11 @@ public sealed class HotRestartService : IRestartServices, IDisposable
             _lifetime.Token.ThrowIfCancellationRequested();
 
             var monitor = session.Monitor;
+            if (monitor is null)
+            {
+                return false;
+            }
+
             var state = monitor.LatestState;
             if (state is not null)
             {
@@ -378,6 +404,8 @@ public sealed class HotRestartService : IRestartServices, IDisposable
 
             var core = session.Controller.CoreWebView2
                 ?? throw new InvalidOperationException("预热 WebView 未初始化 CoreWebView2。");
+            var monitor = session.Monitor
+                ?? throw new InvalidOperationException("预热 monitor 尚未安装完成。");
 
             var focusInBrowser = IsKeyboardFocusInsideBrowser();
             session.OldController = oldController;
@@ -389,11 +417,11 @@ public sealed class HotRestartService : IRestartServices, IDisposable
             Log($"swap restore: {restoreDetail}");
 
             oldController.IsVisible = false;
-            _tabs.AdoptController(oldTabId, session.Controller, session.Monitor, moveFocus: focusInBrowser);
+            _tabs.AdoptController(oldTabId, session.Controller, monitor, moveFocus: focusInBrowser);
 
             session.Swapped = true;
             session.SwappedAt = DateTimeOffset.UtcNow;
-            session.SwapPosition = session.Monitor.LatestState?.CurrentTime ?? session.TargetTime;
+            session.SwapPosition = monitor.LatestState?.CurrentTime ?? session.TargetTime;
 
             // Release the old renderer last; a failed close leaves it available for
             // a rollback and is logged instead of blanking the tab.
@@ -421,17 +449,21 @@ public sealed class HotRestartService : IRestartServices, IDisposable
     /// <inheritdoc />
     public async Task<bool> VerifyAsync(string handle, PlayerState expected, TimeSpan window)
     {
-        if (_disposed || !_sessions.TryGetValue(handle, out var session) || !session.Swapped)
+        if (_disposed
+            || !_sessions.TryGetValue(handle, out var session)
+            || !session.Swapped
+            || session.Monitor is null)
         {
             return false;
         }
 
+        var monitor = session.Monitor;
         var stopwatch = Stopwatch.StartNew();
         while (stopwatch.Elapsed < window)
         {
             _lifetime.Token.ThrowIfCancellationRequested();
 
-            var state = session.Monitor.LatestState;
+            var state = monitor.LatestState;
             if (state is not null)
             {
                 var elapsed = (DateTimeOffset.UtcNow - session.SwappedAt).TotalSeconds;
@@ -526,9 +558,12 @@ public sealed class HotRestartService : IRestartServices, IDisposable
 
         try
         {
-            // Any handle still tracked for this tab belongs to the failed attempt;
-            // release its prewarm controller (a swapped one is also the tab's
-            // current controller, which DiscardTab below releases).
+            // Any handle still tracked for this tab belongs to the failed attempt.
+            // Ownership rule: a swapped session's controller/monitor were handed to
+            // TabManager by AdoptController and are released by DiscardTab below;
+            // only its old-instance leftovers are still ours. An un-swapped session
+            // is a service-owned prewarm, so release its controller/monitor (its
+            // old-instance reference, if any, is the tab's controller).
             foreach (var pair in _sessions.ToArray())
             {
                 if (!string.Equals(pair.Value.OldTabId, tabId, StringComparison.Ordinal))
@@ -537,7 +572,10 @@ public sealed class HotRestartService : IRestartServices, IDisposable
                 }
 
                 _sessions.Remove(pair.Key);
-                DisposeSession(pair.Value, disposeNew: true, disposeOld: true);
+                DisposeSession(
+                    pair.Value,
+                    disposeNew: !pair.Value.Swapped,
+                    disposeOld: pair.Value.Swapped);
             }
 
             if (_tabs.GetController(tabId) is not null
@@ -563,11 +601,13 @@ public sealed class HotRestartService : IRestartServices, IDisposable
     /// <inheritdoc />
     public Task DisposeHandleAsync(string handle)
     {
-        if (string.IsNullOrWhiteSpace(handle) || _disposed)
+        if (string.IsNullOrWhiteSpace(handle))
         {
             return Task.CompletedTask;
         }
 
+        // Release even after Dispose: the tracking table is the service's ownership
+        // record, and a late/orphaned handle must never be silently left open.
         if (!_sessions.Remove(handle, out var session))
         {
             return Task.CompletedTask;
@@ -613,7 +653,13 @@ public sealed class HotRestartService : IRestartServices, IDisposable
 
         foreach (var session in _sessions.Values.ToArray())
         {
-            DisposeSession(session, disposeNew: true, disposeOld: true);
+            // Same ownership rule as the cold path: only prewarms still owned by the
+            // service are closed here; a swapped controller belongs to TabManager
+            // (which Window_Closing disposes immediately after this service).
+            DisposeSession(
+                session,
+                disposeNew: !session.Swapped,
+                disposeOld: session.Swapped);
         }
 
         _sessions.Clear();
@@ -895,8 +941,7 @@ public sealed class HotRestartService : IRestartServices, IDisposable
         string handle,
         string? oldTabId,
         double targetTime,
-        CoreWebView2Controller controller,
-        MonitorScript monitor)
+        CoreWebView2Controller controller)
     {
         public string Handle { get; } = handle;
 
@@ -907,7 +952,13 @@ public sealed class HotRestartService : IRestartServices, IDisposable
 
         public CoreWebView2Controller Controller { get; } = controller;
 
-        public MonitorScript Monitor { get; } = monitor;
+        /// <summary>
+        /// Monitor installed on the prewarm. Null only between the provisional
+        /// registration (immediately after controller creation) and the monitor
+        /// installation; <see cref="Dispose"/> can therefore always find and release
+        /// the controller even when closing races those awaits.
+        /// </summary>
+        public MonitorScript? Monitor { get; set; }
 
         /// <summary>Resume path that put the prewarm at the target.</summary>
         public HotRestartPath Path { get; set; } = HotRestartPath.None;
