@@ -17,6 +17,7 @@ using Skiff.Core.Lifecycle;
 using Skiff.Core.Memory;
 using Skiff.Core.Restart;
 using Skiff.Core.Session;
+using Skiff.Core.Settings;
 using Skiff.Services;
 using Skiff.Views;
 
@@ -102,6 +103,7 @@ public partial class MainWindow : Window
     private HotRestartService? _hotRestart;
     private DiagnosticsView? _diagnosticsWindow;
     private TaskManagerView? _taskManagerWindow;
+    private SettingsView? _settingsWindow;
     private bool _restarting;
     private string? _renderedActiveTabId;
     private bool _closing;
@@ -118,7 +120,11 @@ public partial class MainWindow : Window
     {
         try
         {
-            _environment = await WebView2Host.EnsureEnvironmentAsync();
+            // The environment is created exactly once, so the MSE buffer caps
+            // from settings.json must be known here; a settings edit that changes
+            // them is surfaced as "restart required" in the settings view.
+            var startupSettings = SkiffSettings.Load(SkiffPaths.SettingsPath);
+            _environment = await WebView2Host.EnsureEnvironmentAsync(startupSettings);
             if (_closing)
             {
                 return;
@@ -289,7 +295,8 @@ public partial class MainWindow : Window
                 tab.TabId == activeId,
                 TabBadge.Format(bytes, shared),
                 CreateStateBrush(state),
-                TabBadge.StateLabel(state)));
+                TabBadge.StateLabel(state),
+                tab.IsTheaterCropped));
         }
 
         _renderedActiveTabId = activeId;
@@ -378,6 +385,35 @@ public partial class MainWindow : Window
     }
 
     private void NewTabButton_Click(object sender, RoutedEventArgs e) => NewTab();
+
+    /// <summary>
+    /// Per-tab theatrical crop toggle (剧场裁剪): hides recommendations, the
+    /// sidebar and comments through injected CSS while keeping the player. The
+    /// flag lives on the tab record, so the debounced session save persists it
+    /// and a restored/discarded-then-rebuilt tab comes back cropped.
+    /// </summary>
+    private void TheaterButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_tabs is null || sender is not FrameworkElement { Tag: string tabId })
+        {
+            return;
+        }
+
+        var tab = _tabs.Tabs.FirstOrDefault(candidate =>
+            string.Equals(candidate.TabId, tabId, StringComparison.Ordinal));
+        if (tab is null)
+        {
+            return;
+        }
+
+        var enabled = !tab.IsTheaterCropped;
+        if (_tabs.SetTheaterCrop(tabId, enabled))
+        {
+            ShowShellStatus(enabled
+                ? "已开启剧场裁剪：隐藏推荐/侧栏/评论，只保留播放器。"
+                : "已关闭剧场裁剪。");
+        }
+    }
 
     private void NewTab()
     {
@@ -697,7 +733,7 @@ public partial class MainWindow : Window
 
                     try
                     {
-                        tabs.CreateTab(tab.Url, tab.IsPinned);
+                        tabs.CreateTab(tab.Url, tab.IsPinned, tab.TheaterCropped);
                         restored++;
                     }
                     catch (ArgumentException)
@@ -751,7 +787,11 @@ public partial class MainWindow : Window
         try
         {
             var session = tabs.Tabs
-                .Select(tab => new SessionTab(tab.Url, tab.IsPinned, ScrollY: 0))
+                .Select(tab => new SessionTab(
+                    tab.Url,
+                    tab.IsPinned,
+                    ScrollY: 0,
+                    TheaterCropped: tab.IsTheaterCropped))
                 .ToArray();
             WriteFileAtomically(SkiffPaths.SessionPath, SessionStore.Serialize(session));
         }
@@ -1180,6 +1220,42 @@ public partial class MainWindow : Window
         view.Show();
     }
 
+    // ---- settings (Task 13) ---------------------------------------------
+
+    /// <summary>
+    /// Opens (or re-activates) the settings window. The window validates the
+    /// form, writes <c>settings.json</c> and hands the fresh snapshot back here:
+    /// the blocklist toggle applies immediately, while the lifecycle engine picks
+    /// up thresholds/budgets/whitelist on its next 10s tick (it reloads the file
+    /// when its timestamp changes). The MSE buffer caps and the proxy switch are
+    /// read only when the shared WebView2 environment is created, so the window
+    /// states that those require an application restart.
+    /// </summary>
+    private void SettingsButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_settingsWindow is { IsLoaded: true })
+        {
+            _settingsWindow.Activate();
+            return;
+        }
+
+        var view = new SettingsView(SkiffSettings.Load(SkiffPaths.SettingsPath), OnSettingsSaved)
+        {
+            Owner = this,
+        };
+        view.Closed += (_, _) => _settingsWindow = null;
+        _settingsWindow = view;
+        view.Show();
+    }
+
+    private void OnSettingsSaved(SkiffSettings settings)
+    {
+        _requestBlocker?.UpdateSettings(settings);
+        ShowShellStatus(
+            "设置已保存：白名单/拦截开关立即生效，生命周期与看门狗在下一个 10s tick 生效；"
+            + "MSE 缓冲上限与系统代理需重启应用。");
+    }
+
     // ---- task manager + HUD badges (Task 12) ----------------------------
 
     /// <summary>
@@ -1537,7 +1613,8 @@ public sealed class TabItemViewModel : INotifyPropertyChanged
         bool isActive,
         string memoryText,
         Brush stateBrush,
-        string stateLabel)
+        string stateLabel,
+        bool isTheaterCropped = false)
     {
         TabId = tabId;
         // The title carries the pin marker so pinned tabs stay recognisable even
@@ -1545,6 +1622,7 @@ public sealed class TabItemViewModel : INotifyPropertyChanged
         Title = isPinned ? "📌 " + title : title;
         IsPinned = isPinned;
         IsActive = isActive;
+        IsTheaterCropped = isTheaterCropped;
         _memoryText = memoryText;
         _stateBrush = stateBrush;
         _stateLabel = stateLabel;
@@ -1559,6 +1637,9 @@ public sealed class TabItemViewModel : INotifyPropertyChanged
     public bool IsPinned { get; }
 
     public bool IsActive { get; }
+
+    /// <summary>Whether the tab's theatrical crop (剧场裁剪) is enabled.</summary>
+    public bool IsTheaterCropped { get; }
 
     /// <summary>Per-tab MB text updated in place every 10s (with the shared marker).</summary>
     public string MemoryText

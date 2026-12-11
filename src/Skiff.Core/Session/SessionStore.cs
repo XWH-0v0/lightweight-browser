@@ -3,10 +3,21 @@ using System.Text.Json;
 namespace Skiff.Core.Session;
 
 /// <summary>
-/// One tab captured for session restore: its URL, whether it was pinned, and
-/// the vertical scroll offset at capture time.
+/// One tab captured for session restore: its URL, whether it was pinned, the
+/// vertical scroll offset at capture time and whether the per-tab theatrical
+/// crop (剧场裁剪) is enabled.
 /// </summary>
-public record SessionTab(string Url, bool IsPinned, double ScrollY);
+/// <remarks>
+/// <paramref name="TheaterCropped"/> is an additive optional positional
+/// parameter (ruling R23): existing constructor calls keep compiling and a
+/// session file written before this field existed deserializes it as
+/// <c>false</c>, so older sessions keep restoring unchanged.
+/// </remarks>
+public record SessionTab(
+    string Url,
+    bool IsPinned,
+    double ScrollY,
+    bool TheaterCropped = false);
 
 /// <summary>
 /// Serializes and restores the ordered tab list as JSON. Pure logic: no file
@@ -59,7 +70,11 @@ public static class SessionStore
                     return Array.Empty<SessionTab>();
                 }
 
-                restored.Add(new SessionTab(tab.Url, tab.IsPinned, tab.ScrollY));
+                restored.Add(new SessionTab(
+                    tab.Url,
+                    tab.IsPinned,
+                    tab.ScrollY,
+                    tab.TheaterCropped));
             }
 
             return restored;
@@ -73,7 +88,13 @@ public static class SessionStore
 
     /// <summary>
     /// Nullable mirror used for deserialization so a missing or null URL can be
-    /// detected instead of silently creating an unusable tab.
+    /// detected instead of silently creating an unusable tab. A session file
+    /// written before <c>theaterCropped</c> existed leaves the member at its
+    /// <c>false</c> default, which is the desired restore behaviour.
     /// </summary>
-    private sealed record SessionTabDto(string? Url, bool IsPinned, double ScrollY);
+    private sealed record SessionTabDto(
+        string? Url,
+        bool IsPinned,
+        double ScrollY,
+        bool TheaterCropped);
 }

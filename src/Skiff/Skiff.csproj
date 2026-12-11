@@ -23,4 +23,20 @@
     <UseWPF>true</UseWPF>
   </PropertyGroup>
 
+  <!-- Publish configuration (Task 13): one self-contained Skiff.exe that carries the
+       .NET runtime and extracts the native WebView2 loader at startup. Trimming is
+       deliberately NOT enabled (WPF and the WebView2 SDK are not trim-compatible);
+       instead the bundle is compressed, which takes the artifact from ~135 MB to
+       ~63 MB without touching any application code. Reference XML docs are not
+       published so the output folder holds only Skiff.exe plus debugging symbols.
+       Publish command (see the task report):
+       dotnet publish src/Skiff -c Release -r win-x64 -p:SelfContained=true
+         -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -->
+  <PropertyGroup>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <PublishReferencesDocumentationFiles>false</PublishReferencesDocumentationFiles>
+  </PropertyGroup>
+
 </Project>

@@ -7,10 +7,21 @@ namespace Skiff.Services;
 
 /// <summary>
 /// One tab as exposed to the rest of the shell and to later lifecycle/restart
-/// tasks: a stable id, the current URL and the pinned flag that session restore
-/// must preserve. The record is immutable; a tab's URL change replaces it.
+/// tasks: a stable id, the current URL, the pinned flag that session restore
+/// must preserve and the per-tab theatrical crop flag. The record is immutable;
+/// a tab's URL or flags change replaces it.
 /// </summary>
-public record TabRecord(string TabId, string Url, bool IsPinned);
+/// <param name="IsTheaterCropped">
+/// Whether the tab currently hides recommendations/sidebar/comments through the
+/// injected theater-crop CSS. Persisted with the session; an additive optional
+/// positional parameter (ruling R23) so existing construction sites keep
+/// compiling.
+/// </param>
+public record TabRecord(
+    string TabId,
+    string Url,
+    bool IsPinned,
+    bool IsTheaterCropped = false);
 
 /// <summary>
 /// Owns the tab list and exactly one <see cref="CoreWebView2Controller"/> per
@@ -101,18 +112,26 @@ public sealed class TabManager : IDisposable
     /// <see cref="ArgumentException"/> for a null/empty/whitespace URL (a tab
     /// without a URL cannot be session-restored and cannot be navigated).
     /// </summary>
-    public TabRecord CreateTab(string url) => CreateTab(url, isPinned: false);
+    public TabRecord CreateTab(string url) => CreateTab(url, isPinned: false, theaterCropped: false);
 
     /// <summary>
     /// Creates a tab, optionally restoring its pinned flag. The overload exists
     /// for session restore; normal user-created tabs are not pinned.
     /// </summary>
-    public TabRecord CreateTab(string url, bool isPinned)
+    public TabRecord CreateTab(string url, bool isPinned) =>
+        CreateTab(url, isPinned, theaterCropped: false);
+
+    /// <summary>
+    /// Creates a tab with both persisted flags. The theater crop is applied once
+    /// the controller exists (immediately and again after every navigation), so
+    /// a restored cropped tab comes back cropped.
+    /// </summary>
+    public TabRecord CreateTab(string url, bool isPinned, bool theaterCropped)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(url);
         ThrowIfDisposed();
 
-        var entry = new TabEntry(new TabRecord(Guid.NewGuid().ToString("N"), url, isPinned))
+        var entry = new TabEntry(new TabRecord(Guid.NewGuid().ToString("N"), url, isPinned, theaterCropped))
         {
             Title = url,
         };
@@ -122,7 +141,7 @@ public sealed class TabManager : IDisposable
             _activeTabId = entry.Record.TabId;
         }
 
-        Log($"tab {entry.Record.TabId} created: {url} (pinned={isPinned})");
+        Log($"tab {entry.Record.TabId} created: {url} (pinned={isPinned}, theater={theaterCropped})");
         TabsChanged?.Invoke();
         _ = InitializeTabAsync(entry);
         return entry.Record;
@@ -255,6 +274,40 @@ public sealed class TabManager : IDisposable
     }
 
     /// <summary>
+    /// Turns the tab's theatrical crop on or off. The flag is kept in the tab
+    /// record (so the session persists it and it survives discard/rebuild), and
+    /// a live controller applies/removes the CSS immediately; a discarded tab
+    /// gets it on rebuild. Returns <c>false</c> for an unknown tab id.
+    /// </summary>
+    public bool SetTheaterCrop(string tabId, bool enabled)
+    {
+        ThrowIfDisposed();
+
+        var entry = Find(tabId);
+        if (entry is null)
+        {
+            return false;
+        }
+
+        if (entry.Record.IsTheaterCropped == enabled)
+        {
+            return true;
+        }
+
+        entry.Record = entry.Record with { IsTheaterCropped = enabled };
+        Log($"tab {tabId} theater-crop={enabled}");
+        TabsChanged?.Invoke();
+        if (entry.TheaterCrop is { } injector)
+        {
+            // The flag is the source of truth; a failed injection is logged by
+            // the injector and retried on the next navigation.
+            _ = injector.SetEnabledAsync(enabled);
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Releases the tab's controller/monitor while keeping its tab entry (URL,
     /// title, pinned flag) for a later <see cref="RebuildTabAsync"/>. This is the
     /// lifecycle engine's <see cref="Core.Lifecycle.TabLifecycleState.Discarded"/>
@@ -343,6 +396,7 @@ public sealed class TabManager : IDisposable
 
             entry.Controller = controller;
             entry.Monitor = monitor;
+            entry.TheaterCrop = new TheaterCropInjector(core, _log);
             entry.Discarded = false;
             AttachControllerEvents(entry, controller);
             ApplyGeometry(controller);
@@ -356,6 +410,10 @@ public sealed class TabManager : IDisposable
             {
                 controller.IsVisible = false;
             }
+
+            // The crop is installed before the real navigation so the first
+            // document of the rebuilt page already carries it.
+            await ApplyTheaterCropIfEnabledAsync(entry);
 
             if (scrollY > 0)
             {
@@ -490,6 +548,8 @@ public sealed class TabManager : IDisposable
         EnsureRequestBlocker(core, tabId);
         entry.Controller = controller;
         entry.Monitor = monitor;
+        entry.TheaterCrop?.Dispose();
+        entry.TheaterCrop = new TheaterCropInjector(core, _log);
         entry.Discarded = false;
         AttachControllerEvents(entry, controller);
         entry.Title = TitleFrom(core, entry.Record.Url);
@@ -504,6 +564,13 @@ public sealed class TabManager : IDisposable
         }
 
         SyncRecordFromCore(entry);
+        if (entry.Record.IsTheaterCropped && entry.TheaterCrop is { } crop)
+        {
+            // Adoption happens after the swapped page is already loaded, so the
+            // crop is re-applied to the live document.
+            _ = crop.SetEnabledAsync(true);
+        }
+
         Log($"tab {tabId} adopted restarted controller");
         TabsChanged?.Invoke();
     }
@@ -560,6 +627,7 @@ public sealed class TabManager : IDisposable
 
             entry.Controller = controller;
             entry.Monitor = monitor;
+            entry.TheaterCrop = new TheaterCropInjector(core, _log);
             AttachControllerEvents(entry, controller);
             entry.Title = TitleFrom(core, entry.Record.Url);
             ApplyGeometry(controller);
@@ -575,6 +643,7 @@ public sealed class TabManager : IDisposable
             }
 
             SyncRecordFromCore(entry);
+            await ApplyTheaterCropIfEnabledAsync(entry);
             Log($"tab {entry.Record.TabId} ready: {entry.Record.Url}");
             TabsChanged?.Invoke();
         }
@@ -738,6 +807,10 @@ public sealed class TabManager : IDisposable
 
     private void DisposeEntry(TabEntry entry)
     {
+        var theater = entry.TheaterCrop;
+        entry.TheaterCrop = null;
+        theater?.Dispose();
+
         var monitor = entry.Monitor;
         entry.Monitor = null;
         if (monitor is not null)
@@ -796,6 +869,21 @@ public sealed class TabManager : IDisposable
 
     private void Log(string message) => _log($"[tabs {DateTime.Now:HH:mm:ss}] {message}");
 
+    /// <summary>
+    /// Applies the persisted crop flag to a freshly created controller. Failures
+    /// are logged inside the injector; the tab keeps the flag so a rebuild or a
+    /// later navigation retries.
+    /// </summary>
+    private static async Task ApplyTheaterCropIfEnabledAsync(TabEntry entry)
+    {
+        if (!entry.Record.IsTheaterCropped || entry.TheaterCrop is not { } injector)
+        {
+            return;
+        }
+
+        await injector.SetEnabledAsync(true);
+    }
+
     private sealed class TabEntry(TabRecord record)
     {
         public TabRecord Record { get; set; } = record;
@@ -805,6 +893,9 @@ public sealed class TabManager : IDisposable
         public CoreWebView2Controller? Controller { get; set; }
 
         public MonitorScript? Monitor { get; set; }
+
+        /// <summary>Theater-crop CSS injector for the live controller, if any.</summary>
+        public TheaterCropInjector? TheaterCrop { get; set; }
 
         /// <summary>True while the controller was released by <see cref="DiscardTab"/>.</summary>
         public bool Discarded { get; set; }

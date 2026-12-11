@@ -40,6 +40,48 @@ public class SessionStoreTests
         Assert.Equal("https://example.com/a", tab.Url);
         Assert.True(tab.IsPinned);
         Assert.Equal(42.5, tab.ScrollY);
+
+        // R23: a session file written before theaterCropped existed restores the
+        // crop as off instead of failing.
+        Assert.False(tab.TheaterCropped);
+    }
+
+    [Fact]
+    public void Roundtrip_Preserves_Theater_Crop()
+    {
+        IReadOnlyList<SessionTab> tabs =
+        [
+            new SessionTab("https://www.bilibili.com/video/BV1GJ411x7h7", true, 0, TheaterCropped: true),
+            new SessionTab("https://example.com", false, 0),
+        ];
+
+        var loaded = SessionStore.Deserialize(SessionStore.Serialize(tabs));
+
+        Assert.Equal(2, loaded.Count);
+        Assert.True(loaded[0].TheaterCropped);
+        Assert.False(loaded[1].TheaterCropped);
+        Assert.Equal(tabs[0], loaded[0]);
+        Assert.Equal(tabs[1], loaded[1]);
+    }
+
+    [Fact]
+    public void Deserialize_Legacy_Session_Without_Theater_Crop_Defaults_Off()
+    {
+        var loaded = SessionStore.Deserialize(
+            """[{"url":"https://example.com/old","isPinned":true,"scrollY":12.5}]""");
+
+        var tab = Assert.Single(loaded);
+        Assert.False(tab.TheaterCropped);
+        Assert.True(tab.IsPinned);
+        Assert.Equal(12.5, tab.ScrollY);
+    }
+
+    [Fact]
+    public void Serialize_Writes_Theater_Crop_As_CamelCase()
+    {
+        var json = SessionStore.Serialize([new SessionTab("https://example.com", false, 0, true)]);
+
+        Assert.Contains("\"theaterCropped\": true", json);
     }
 
     [Theory]

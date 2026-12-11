@@ -59,6 +59,27 @@
                                                    Foreground="#666666"
                                                    VerticalAlignment="Center"
                                                    ToolTip="本标签私有内存；* 表示共享进程按各标签全量计入" />
+                                        <Button Content="🎬"
+                                                Tag="{Binding TabId}"
+                                                Click="TheaterButton_Click"
+                                                Focusable="False"
+                                                Margin="6,0,0,0"
+                                                Padding="3,0"
+                                                ToolTip="剧场裁剪：隐藏推荐/侧栏/评论，只保留播放器（逐标签，随会话保存）">
+                                            <Button.Style>
+                                                <Style TargetType="Button">
+                                                    <Setter Property="Background" Value="Transparent" />
+                                                    <Setter Property="BorderThickness" Value="0" />
+                                                    <Setter Property="Opacity" Value="0.35" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsTheaterCropped}" Value="True">
+                                                            <Setter Property="Opacity" Value="1" />
+                                                            <Setter Property="Background" Value="#B3E5FC" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Button.Style>
+                                        </Button>
                                         <Button Content="📌"
                                                 Tag="{Binding TabId}"
                                                 Click="PinButton_Click"
@@ -117,6 +138,13 @@
                             Margin="8,0,0,0"
                             IsEnabled="False"
                             Click="HotRestartButton_Click" />
+                    <Button x:Name="SettingsButton"
+                            DockPanel.Dock="Right"
+                            Content="设置"
+                            Padding="12,4"
+                            Margin="8,0,0,0"
+                            ToolTip="阈值 / 预算 / 白名单 / 拦截 / MSE 缓冲 / 勿扰"
+                            Click="SettingsButton_Click" />
                     <Button x:Name="DiagnosticsButton"
                             DockPanel.Dock="Right"
                             Content="诊断"
