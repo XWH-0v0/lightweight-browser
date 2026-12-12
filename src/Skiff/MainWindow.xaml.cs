@@ -128,6 +128,8 @@ public partial class MainWindow : Window, IGovernanceHost
     private bool _windowFullscreen;
     private bool _contentFullscreen;
     private string? _contentFullscreenTabId;
+    private bool _contentGeometryFull;
+    private readonly FullScreenTrace? _fsTrace = FullScreenTrace.OpenFromEnvironment();
     private WindowState _contentRestoreState;
     private WindowStyle _contentRestoreStyle;
     private ResizeMode _contentRestoreResizeMode;
@@ -188,6 +190,13 @@ public partial class MainWindow : Window, IGovernanceHost
             _tabs.TabsChanged += Tabs_TabsChanged;
             _tabs.FullScreenChanged += Tabs_FullScreenChanged;
             _tabs.LoadingChanged += (_, _) => UpdateLoadProgress();
+            SourceInitialized += (_, _) =>
+            {
+                if (PresentationSource.FromVisual(this) is HwndSource source)
+                {
+                    source.AddHook(WndProc_FullScreenUnmaximize);
+                }
+            };
             _loadProgressTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(30) };
             _loadProgressTimer.Tick += (_, _) => UpdateLoadProgress();
             _loadProgressTimer.Start();
@@ -426,6 +435,7 @@ public partial class MainWindow : Window, IGovernanceHost
     /// </summary>
     private void Tabs_FullScreenChanged(string tabId, bool contains)
     {
+        _fsTrace?.Write("event", $"tab={tabId} contains={contains} active={_tabs?.ActiveTabId} contentFs={_contentFullscreen} winState={WindowState} style={WindowStyle}");
         if (_closing)
         {
             return;
@@ -455,6 +465,8 @@ public partial class MainWindow : Window, IGovernanceHost
                 : RestoreBounds;
             _contentFullscreen = true;
             _contentFullscreenTabId = tabId;
+            _contentGeometryFull = false;
+            _fsTrace?.Write("enter", $"tab={tabId} restoreState={_contentRestoreState} restoreStyle={_contentRestoreStyle} bounds={_contentRestoreBounds}");
 
             // Apply the chrome/window adaptation after the runtime's fullscreen
             // transition settles: resizing/re-styling the host window inside (or
@@ -481,7 +493,9 @@ public partial class MainWindow : Window, IGovernanceHost
                     return;
                 }
 
-                var core = _contentFullscreenTabId is { } gTab ? _tabs?.GetCore(gTab) : null;
+                var gTab = _contentFullscreenTabId;
+                var core = gTab is not null ? _tabs?.GetCore(gTab) : null;
+                _fsTrace?.Write("guard", $"tab={gTab} corePresent={core is not null} contains={core?.ContainsFullScreenElement} winState={WindowState}");
                 if (core is null || !core.ContainsFullScreenElement)
                 {
                     ExitContentFullscreen();
@@ -509,16 +523,25 @@ public partial class MainWindow : Window, IGovernanceHost
             TabStripChrome.Visibility = Visibility.Collapsed;
             ToolbarChrome.Visibility = Visibility.Collapsed;
             BookmarkChrome.Visibility = Visibility.Collapsed;
+            // Decide by the CURRENT state: the wndproc hook may have dropped the
+            // maximize already (runtime fullscreen move), in which case the full
+            // monitor-covering geometry applies even though enter captured
+            // Maximized.
+            var stillMaximized = WindowState != WindowState.Normal;
+            _fsTrace?.Write("geometry", $"branch={(stillMaximized ? "maximized-chrome-only" : "normal-full")} winStateBefore={WindowState} captured={_contentRestoreState}");
 
-            if (_contentRestoreState != WindowState.Normal)
+            if (stillMaximized)
             {
                 // From a maximized window, re-styling/resizing the host races the
                 // runtime's fullscreen transition and aborts the grant. Keep the
                 // maximized geometry: the video fills the work area (taskbar
                 // stays visible) — documented limitation, grant survives.
+                _contentGeometryFull = false;
                 Debug.WriteLine("[shell] content fullscreen: maximized host, chrome-only adaptation");
                 return;
             }
+
+            _contentGeometryFull = true;
 
             WindowStyle = WindowStyle.None;
             ResizeMode = ResizeMode.NoResize;
@@ -550,16 +573,23 @@ public partial class MainWindow : Window, IGovernanceHost
     {
         try
         {
+            _fsTrace?.Write("exit", $"restoreState={_contentRestoreState} winState={WindowState} geometryFull={_contentGeometryFull}");
             TabStripChrome.Visibility = Visibility.Visible;
             ToolbarChrome.Visibility = Visibility.Visible;
             BookmarkChrome.Visibility = Visibility.Visible;
 
-            if (_contentRestoreState != WindowState.Normal)
+            if (!_contentGeometryFull)
             {
-                // Maximized-host branch never touched window geometry/style.
+                // Chrome-only branch never touched window geometry/style; just
+                // put back the captured window state (e.g. maximized).
+                if (_contentRestoreState != WindowState.Normal)
+                {
+                    WindowState = _contentRestoreState;
+                }
+
                 _contentFullscreen = false;
                 _contentFullscreenTabId = null;
-                Debug.WriteLine("[shell] content fullscreen exit (maximized host)");
+                Debug.WriteLine("[shell] content fullscreen exit (chrome-only)");
                 return;
             }
 
@@ -586,6 +616,34 @@ public partial class MainWindow : Window, IGovernanceHost
     }
 
     private const uint MonitorDefaultToNearest = 2;
+    private const int WmWindowPosChanged = 0x0047;
+
+    /// <summary>
+    /// The WebView2 runtime moves/resizes the host window itself when a document
+    /// enters fullscreen. While WPF thinks the window is maximized it re-asserts
+    /// the work-area geometry on the next layout pass, which cancels the
+    /// runtime's fullscreen transition before ContainsFullScreenElementChanged
+    /// ever fires (the maximized-host "fullscreen becomes web fullscreen" bug).
+    /// When we observe the runtime's fullscreen window move while maximized AND
+    /// the active document already reports a fullscreen element, drop WPF's
+    /// maximize so the transition can complete; the normal enter path then
+    /// applies the chrome/geometry adaptation and exit restores the maximize.
+    /// </summary>
+    private IntPtr WndProc_FullScreenUnmaximize(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WmWindowPosChanged && WindowState == WindowState.Maximized && !_closing)
+        {
+            var activeTab = _tabs?.ActiveTabId;
+            var core = activeTab is not null ? _tabs.GetCore(activeTab) : null;
+            if (core is not null && core.ContainsFullScreenElement)
+            {
+                _fsTrace?.Write("hook-unmaximize", $"active={activeTab}");
+                WindowState = WindowState.Normal;
+            }
+        }
+
+        return IntPtr.Zero;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct MonitorRect
