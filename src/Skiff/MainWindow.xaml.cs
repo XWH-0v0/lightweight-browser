@@ -29,7 +29,7 @@ namespace Skiff;
 /// hot-restart button. Web content is hosted by <see cref="BrowserSurface"/>, one
 /// raw WebView2 controller per tab from the single shared environment.
 /// </summary>
-public partial class MainWindow : Window
+public partial class MainWindow : Window, IGovernanceHost
 {
     private const string StartupUrl = "https://www.bilibili.com";
     private static readonly TimeSpan MemorySampleInterval = TimeSpan.FromSeconds(10);
@@ -43,23 +43,11 @@ public partial class MainWindow : Window
     /// <summary>Reason token used for a user-triggered restart.</summary>
     private const string RestartReasonManual = "manual";
 
-    /// <summary>System available physical memory below this fraction defers the prewarm.</summary>
-    private const double SystemMemoryLowFraction = 0.10;
-
-    /// <summary>
-    /// One tab's watchdog history is kept for the slope window plus one tick; older
-    /// points can never affect the decision.
-    /// </summary>
-    private static readonly TimeSpan WatchdogHistoryMargin = TimeSpan.FromSeconds(10);
-
     /// <summary>
     /// Upper bound for the per-tab scroll capture on a session save. A wedged or
     /// script-blocking page must not delay the debounced save/crash flush forever.
     /// </summary>
     private static readonly TimeSpan SessionScrollCaptureTimeout = TimeSpan.FromSeconds(2);
-
-    /// <summary>Safety cap on history points per tab (10s ticks, ~10min window).</summary>
-    private const int WatchdogHistoryLimit = 200;
 
     /// <summary>
     /// Tab id written for sampled processes the frame map attributes to no tab
@@ -93,10 +81,7 @@ public partial class MainWindow : Window
     private static readonly IReadOnlyDictionary<string, uint> EmptyMainFrameIds =
         new Dictionary<string, uint>();
 
-    private readonly TabMemoryAggregator _memoryAggregator = new();
     private readonly List<string> _restartHistory = new();
-    private readonly Dictionary<string, List<TabMemoryPoint>> _watchdogHistory = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, DateTimeOffset> _lastRestartAt = new(StringComparer.Ordinal);
     private readonly DiagnosticsLog _diagnostics = new();
     private readonly ObservableCollection<TabItemViewModel> _tabItems = [];
     private readonly ObservableCollection<BookmarkItemViewModel> _bookmarkItems = [];
@@ -112,6 +97,7 @@ public partial class MainWindow : Window
     private bool _samplingMemory;
     private TabManager? _tabs;
     private LifecycleEngine? _lifecycle;
+    private GovernanceController? _governance;
     private HotRestartService? _hotRestart;
     private DiagnosticsView? _diagnosticsWindow;
     private TaskManagerView? _taskManagerWindow;
@@ -195,6 +181,11 @@ public partial class MainWindow : Window
             // R6: the tab being hot-restarted must not be demoted (frozen/discarded)
             // before its prewarm has been swapped in.
             _lifecycle.IsPrewarmExempt = tabId => _hotRestart?.IsRestartExempt(tabId) == true;
+
+            // The governance controller owns the per-tab watchdog history and the
+            // restart-debounce timestamps; created after the lifecycle wiring so
+            // every member it reads through IGovernanceHost is live.
+            _governance = new GovernanceController(this);
             HotRestartButton.IsEnabled = true;
             StartMemorySampling();
         }
@@ -208,6 +199,46 @@ public partial class MainWindow : Window
                 MessageBoxImage.Error);
         }
     }
+
+    // ---- governance host (GovernanceController seam) --------------------
+
+    /// <summary>
+    /// The active tab's governance-relevant facts: the main video must be playing
+    /// and the controller still live. <c>null</c> covers every "no active tab"
+    /// state (startup, closing, all tabs gone).
+    /// </summary>
+    GovernanceTab? IGovernanceHost.ActiveTab
+    {
+        get
+        {
+            var tabs = _tabs;
+            if (tabs?.ActiveTab is not { } active)
+            {
+                return null;
+            }
+
+            var state = tabs.GetMonitor(active.TabId)?.LatestState;
+            return new GovernanceTab(
+                active.TabId,
+                VideoPlaying: state is not null && !state.Paused,
+                ControllerReady: tabs.GetController(active.TabId) is not null);
+        }
+    }
+
+    IReadOnlyList<string> IGovernanceHost.LiveTabIds =>
+        _tabs?.Tabs.Select(tab => tab.TabId).ToArray() ?? Array.Empty<string>();
+
+    SkiffSettings IGovernanceHost.Settings => _lifecycle?.Settings ?? SkiffSettings.Default;
+
+    bool IGovernanceHost.IsRestarting => _restarting;
+
+    bool IGovernanceHost.IsClosing => _closing;
+
+    (long AvailableBytes, long LowThresholdBytes) IGovernanceHost.ReadSystemMemory() =>
+        SystemMemory.Read();
+
+    IReadOnlyDictionary<string, IReadOnlyList<int>> IGovernanceHost.FrameMap =>
+        _processAccounting?.FrameMap ?? EmptyFrameMap;
 
     private void Window_Closing(object? sender, CancelEventArgs e)
     {
@@ -1027,89 +1058,6 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// One 10s-tick governance step for the active tab only: aggregate the
-    /// active tab's memory, feed its history (oldest first) to
-    /// <see cref="GrowthWatchdog"/> with system available memory and the 10%
-    /// low-memory threshold from <c>GlobalMemoryStatusEx</c>, then start the
-    /// orchestrator when a restart is warranted. Returns <c>null</c> for every
-    /// guard: no active/ready tab, no playing main video, do-not-disturb,
-    /// already restarting, or a non-positive memory attribution.
-    /// </summary>
-    /// <remarks>
-    /// Second-review guards: hidden-but-audible tabs are deliberately outside the
-    /// governance scope (design §12), so the watchdog never runs for them; the
-    /// "勿扰" setting skips governance entirely; the restarting tab is exempt from
-    /// lifecycle demotion through <see cref="LifecycleEngine.IsPrewarmExempt"/>.
-    /// </remarks>
-    private WatchdogTrigger? EvaluateWatchdog(IReadOnlyList<ProcessSample> samples, DateTimeOffset now)
-    {
-        var tabs = _tabs;
-        var lifecycle = _lifecycle;
-        if (tabs is null || lifecycle is null || _restarting || _closing)
-        {
-            return null;
-        }
-
-        var settings = lifecycle.Settings;
-        if (settings.DoNotDisturb)
-        {
-            Debug.WriteLine("[watchdog] skipped: do-not-disturb is on");
-            return null;
-        }
-
-        if (tabs.ActiveTab is not { } active)
-        {
-            return null;
-        }
-
-        var activeTabId = active.TabId;
-        var monitor = tabs.GetMonitor(activeTabId);
-        var player = monitor?.LatestState;
-        if (player is null || player.Paused || tabs.GetController(activeTabId) is null)
-        {
-            // Only the ACTIVE tab whose probe reports a playing MAIN video is in
-            // scope; a hidden audible tab must never be restarted behind the user.
-            return null;
-        }
-
-        var privateBytes = ResolveTabBytes(activeTabId, samples);
-        if (privateBytes <= 0)
-        {
-            return null;
-        }
-
-        var config = settings.Watchdog;
-        var history = GetWatchdogHistory(activeTabId);
-        history.Add(new TabMemoryPoint(now, privateBytes));
-        PruneWatchdogHistory(now, config, tabs);
-
-        var (availableBytes, lowMemoryThresholdBytes) = ReadSystemMemory();
-        var lastRestart = _lastRestartAt.TryGetValue(activeTabId, out var at)
-            ? at
-            : (DateTimeOffset?)null;
-        var decision = GrowthWatchdog.Evaluate(
-            history,
-            now,
-            videoPlaying: true,
-            lastRestart,
-            availableBytes,
-            lowMemoryThresholdBytes,
-            config);
-
-        if (decision == RestartDecision.None)
-        {
-            return null;
-        }
-
-        var reason = DescribeRestartReason(decision, history[^1], config);
-        var pid = ResolveTabPid(activeTabId);
-        Debug.WriteLine(
-            $"[watchdog {DateTime.Now:HH:mm:ss}] tab {activeTabId}: {decision} ({reason}) "
-            + $"bytes={privateBytes} available={availableBytes} threshold={lowMemoryThresholdBytes}");
-        return new WatchdogTrigger(activeTabId, decision, reason, privateBytes, pid);
-    }
-
-    /// <summary>
     /// Shared restart entry point for the watchdog and the manual button. All
     /// outcomes — done, aborted, rolled back, cold restarted, deferred — are
     /// appended to <see cref="DiagnosticsLog"/> as one <c>Kind=Restart</c> row so
@@ -1149,7 +1097,7 @@ public partial class MainWindow : Window
         }
 
         var elapsed = stopwatch.Elapsed;
-        _lastRestartAt[tabId] = DateTimeOffset.UtcNow;
+        _governance?.RecordRestart(tabId, DateTimeOffset.UtcNow);
         AppendRestartDiagnostic(tabId, reason, outcome, elapsed, privateBytes, pid);
 
         if (_closing)
@@ -1206,114 +1154,30 @@ public partial class MainWindow : Window
         _ => outcome.ToString(),
     };
 
-    private List<TabMemoryPoint> GetWatchdogHistory(string tabId)
-    {
-        if (!_watchdogHistory.TryGetValue(tabId, out var history))
-        {
-            history = new List<TabMemoryPoint>();
-            _watchdogHistory[tabId] = history;
-        }
-
-        return history;
-    }
-
-    private void PruneWatchdogHistory(DateTimeOffset now, WatchdogConfig config, TabManager tabs)
-    {
-        var retention = config.SlopeWindow + WatchdogHistoryMargin;
-        var live = new HashSet<string>(tabs.Tabs.Select(tab => tab.TabId), StringComparer.Ordinal);
-
-        foreach (var tabId in _watchdogHistory.Keys.ToArray())
-        {
-            if (!live.Contains(tabId))
-            {
-                _watchdogHistory.Remove(tabId);
-                continue;
-            }
-
-            var history = _watchdogHistory[tabId];
-            history.RemoveAll(point => point.At < now - retention);
-            if (history.Count > WatchdogHistoryLimit)
-            {
-                history.RemoveRange(0, history.Count - WatchdogHistoryLimit);
-            }
-        }
-
-        foreach (var tabId in _lastRestartAt.Keys.ToArray())
-        {
-            if (!live.Contains(tabId))
-            {
-                _lastRestartAt.Remove(tabId);
-            }
-        }
-    }
-
     /// <summary>
     /// Memory attributed to the real tab <paramref name="tabId"/> through the
     /// per-tab frame map (<see cref="ProcessAccounting"/>). Unlike the M0
     /// prototype there is no <c>main</c> fallback: an unknown/not-yet-attributable
-    /// tab reports zero instead of the whole environment aggregate.
+    /// tab reports zero instead of the whole environment aggregate. Returns zero
+    /// until the governance controller exists (session restore can refresh the tab
+    /// strip before <c>Window_Loaded</c> creates it).
     /// </summary>
-    private long ResolveTabBytes(string tabId, IReadOnlyList<ProcessSample> samples)
-    {
-        if (samples.Count == 0)
-        {
-            return 0;
-        }
-
-        return _memoryAggregator.TabBytes(tabId, samples);
-    }
+    private long ResolveTabBytes(string tabId, IReadOnlyList<ProcessSample> samples) =>
+        _governance?.TabBytes(tabId, samples) ?? 0;
 
     /// <summary>Old renderer pid for the diagnostics row, or 0 when unattributable.</summary>
-    private int ResolveTabPid(string tabId)
-    {
-        var frameMap = _processAccounting?.FrameMap;
-        return frameMap is not null
-            && frameMap.TryGetValue(tabId, out var pids)
-            && pids.Count > 0
-                ? pids[0]
-                : 0;
-    }
-
-    private static string DescribeRestartReason(
-        RestartDecision decision,
-        TabMemoryPoint latest,
-        WatchdogConfig config)
-    {
-        if (decision == RestartDecision.DeferLowMemory)
-        {
-            return "low-memory";
-        }
-
-        if (latest.Bytes >= config.HardBytes)
-        {
-            return "hard-budget";
-        }
-
-        return latest.Bytes >= config.SoftBytes ? "soft-budget" : "slope";
-    }
+    private int ResolveTabPid(string tabId) => _governance?.TabPid(tabId) ?? 0;
 
     /// <summary>
-    /// System available physical memory and the 10% low-memory threshold in
-    /// bytes, via <c>GlobalMemoryStatusEx</c>. A failed call reports "plenty
-    /// available" so a missing counter can only ever fail to defer, never
-    /// spuriously cold-restart.
+    /// Memory HUD attribution for one real tab: its mapped process bytes, with
+    /// <c>*</c> when any owning pid is shared by several tabs (same-site shared
+    /// renderer, iframe/worker process or WMI-fallback renderer). The task manager
+    /// lists the same bytes per process and marks the shared pids. There is no
+    /// <c>main</c> fallback: unattributable bytes stay on the "environment" row.
+    /// Returns (0, false) until the governance controller exists.
     /// </summary>
-    private static (long AvailableBytes, long LowThresholdBytes) ReadSystemMemory()
-    {
-        var status = new MemoryStatusEx
-        {
-            Length = (uint)Marshal.SizeOf<MemoryStatusEx>(),
-        };
-
-        if (!GlobalMemoryStatusEx(ref status) || status.TotalPhys == 0)
-        {
-            return (long.MaxValue, 1);
-        }
-
-        var total = (long)Math.Min(status.TotalPhys, long.MaxValue);
-        var available = (long)Math.Min(status.AvailPhys, long.MaxValue);
-        return (available, Math.Max(1L, (long)(total * SystemMemoryLowFraction)));
-    }
+    private (long Bytes, bool Shared) ResolveTabAttribution(string tabId, IReadOnlyList<ProcessSample> samples) =>
+        _governance?.TabAttribution(tabId, samples) ?? (0, false);
 
     private void ShowRestartStatus(string line)
     {
@@ -1515,29 +1379,24 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Memory HUD attribution for one real tab: its mapped process bytes, with
-    /// <c>*</c> when any owning pid is shared by several tabs (same-site shared
-    /// renderer, iframe/worker process or WMI-fallback renderer). The task manager
-    /// lists the same bytes per process and marks the shared pids. There is no
-    /// <c>main</c> fallback: unattributable bytes stay on the "environment" row.
+    /// One frozen brush per lifecycle state, built once on the UI thread: a state
+    /// dot must not allocate a new <see cref="BrushConverter"/> conversion on each
+    /// 10s HUD refresh.
     /// </summary>
-    private (long Bytes, bool Shared) ResolveTabAttribution(string tabId, IReadOnlyList<ProcessSample> samples)
+    private static readonly Dictionary<TabLifecycleState, Brush> StateBrushCache = new();
+
+    private static Brush CreateStateBrush(TabLifecycleState state)
     {
-        if (samples.Count == 0)
+        if (StateBrushCache.TryGetValue(state, out var cached))
         {
-            return (0, false);
+            return cached;
         }
 
-        var frameMap = _processAccounting?.FrameMap;
-        var bytes = _memoryAggregator.TabBytes(tabId, samples);
-        var shared = frameMap is not null
-            && frameMap.TryGetValue(tabId, out var pids)
-            && pids.Any(_memoryAggregator.IsSharedPid);
-        return (bytes, shared);
+        var brush = (Brush)new BrushConverter().ConvertFromInvariantString(TabBadge.StateColor(state))!;
+        brush.Freeze();
+        StateBrushCache[state] = brush;
+        return brush;
     }
-
-    private static Brush CreateStateBrush(TabLifecycleState state) =>
-        (Brush)new BrushConverter().ConvertFromInvariantString(TabBadge.StateColor(state))!;
 
     // ---- memory HUD (per-tab frame attribution) -------------------------
 
@@ -1593,7 +1452,7 @@ public partial class MainWindow : Window
 
         RefreshTabBadges();
 
-        if (EvaluateWatchdog(samples, now) is { } trigger)
+        if (_governance?.Evaluate(samples, now) is { } trigger)
         {
             // The orchestrator's guards keep exactly one attempt in flight; the
             // await keeps the 10s tick from evaluating the same overage twice.
@@ -1617,11 +1476,10 @@ public partial class MainWindow : Window
         try
         {
             var samples = await _processAccounting.SampleAsync();
-            _memoryAggregator.SetFrameMap(_processAccounting.FrameMap);
             var activeTabId = _tabs?.ActiveTabId;
             var tabBytes = activeTabId is null
                 ? 0
-                : _memoryAggregator.TabBytes(activeTabId, samples);
+                : ResolveTabBytes(activeTabId, samples);
 
             var rendererCount = 0;
             long rendererBytes = 0, gpuBytes = 0, utilityBytes = 0, browserBytes = 0;
@@ -1733,32 +1591,6 @@ public partial class MainWindow : Window
 
     private static string FormatMegabytes(long bytes) =>
         (bytes / (1024.0 * 1024.0)).ToString("F1", CultureInfo.InvariantCulture) + " MB";
-
-    /// <summary>One watchdog decision that should start a restart on the next step.</summary>
-    private readonly record struct WatchdogTrigger(
-        string TabId,
-        RestartDecision Decision,
-        string Reason,
-        long PrivateBytes,
-        int Pid);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MemoryStatusEx
-    {
-        public uint Length;
-        public uint MemoryLoad;
-        public ulong TotalPhys;
-        public ulong AvailPhys;
-        public ulong TotalPageFile;
-        public ulong AvailPageFile;
-        public ulong TotalVirtual;
-        public ulong AvailVirtual;
-        public ulong AvailExtendedVirtual;
-    }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GlobalMemoryStatusEx(ref MemoryStatusEx buffer);
 }
 
 /// <summary>Tab-strip row. Rebuilt from <see cref="TabManager.Tabs"/> on every change.</summary>
