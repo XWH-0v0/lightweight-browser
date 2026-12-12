@@ -36,14 +36,18 @@
 //     counted and their durations summed; the accumulated window is posted and
 //     reset on the tenth tick of the existing 1s interval.
 //
-// Hidden-document cadence (perf batch 2026-12-12): while document.visibilityState
-// is 'hidden', the layout-forcing work (main-video selector/rect scan and the
-// form visibility scan) runs only every HIDDEN_RESCAN_TICKS-th tick; between
-// rescans the cached main video (cheap isConnected re-check) supplies the player
-// message from plain property reads. A cache miss always rescans, so a hidden
-// hot-restart prewarm still discovers its player without extra delay. The audio
-// and capture signals stay on the 1s cadence (cheap, and the lifecycle
-// exemption must be timely). Becoming visible ticks immediately.
+// Cadence (perf batch 2026-12-12, revised same day): the layout-forcing work
+// (main-video selector/rect scan and the form visibility scan) runs only every
+// HIDDEN_RESCAN_TICKS-th tick; between rescans the cached main video (cheap
+// isConnected re-check) supplies the player message from plain property reads.
+// The cache applies to hidden AND visible playing pages — a per-second forced
+// layout on a heavy bilibili page contends with the site's own part-switch
+// reinit. A cache miss always rescans, so a hidden hot-restart prewarm still
+// discovers its player without extra delay. The form scan keeps the 1s cadence
+// only on visible pages without a playing main video (form-only tabs); audio
+// and capture signals stay 1s everywhere (exemption timeliness). The first tick
+// always full-scans (hidden-from-start form exemption). Becoming visible ticks
+// immediately.
 //
 // Main-video selection (second-review revision): a known main-player selector wins;
 // otherwise the video with the largest rendered area wins, with small rendered
@@ -197,9 +201,12 @@
             }
         }
 
-        // Between hidden rescans the cached element supplies the player state
-        // through plain property reads (no querySelectorAll/getBoundingClientRect,
-        // so no forced layout). A disconnected or missing cache always rescans.
+        // Between rescans the cached element supplies the player state through
+        // plain property reads (no querySelectorAll/getBoundingClientRect, so no
+        // forced layout). A disconnected or missing cache always rescans. The
+        // cache applies to VISIBLE pages too: a playing bilibili page carries
+        // preview videos and editables, and a per-second forced layout there
+        // contends with the site's own part-switch reinit work.
         function selectMainVideoCached(fullScan) {
             if (!fullScan && cachedVideo && cachedVideo.isConnected) {
                 return cachedVideo;
@@ -521,10 +528,14 @@
 
         function reportSignals(fullScan) {
             // The form scan forces layout (getClientRects/getComputedStyle per
-            // editable); hidden documents run it only on rescan ticks. Audio
-            // and capture are cheap property reads and stay every-tick so the
+            // editable). It runs every tick only where the exemption cannot
+            // wait: a visible page with no playing main video (form-only tabs).
+            // Hidden pages and playing video pages rescan every 5th tick; the
+            // 10s lifecycle tick still sees the signal in time. Audio and
+            // capture are cheap property reads and stay every-tick so the
             // lifecycle exemptions remain timely.
-            if (fullScan) {
+            const videoPlaying = !!(cachedVideo && cachedVideo.isConnected && !cachedVideo.paused);
+            if (fullScan || (!hidden && !videoPlaying)) {
                 refreshFormSignal();
             }
             refreshCaptureSignal();
@@ -569,8 +580,10 @@
             tickCount++;
             // The first tick always full-scans even when the document starts
             // hidden (session-restored background tab): the form exemption must
-            // exist before the first lifecycle tick can demote the tab.
-            const fullScan = !hidden || tickCount === 1 || (tickCount % HIDDEN_RESCAN_TICKS === 0);
+            // exist before the first lifecycle tick can demote the tab. Later
+            // rescans (selector/rect work) run every 5th tick; between them the
+            // cached main video supplies player state without forced layout.
+            const fullScan = tickCount === 1 || (tickCount % HIDDEN_RESCAN_TICKS === 0);
             reportPlayer(fullScan);
             reportSignals(fullScan);
             reportLongTasks();

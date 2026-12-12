@@ -69,7 +69,7 @@
     <DockPanel>
         <!-- Chrome: tab strip + toolbar + bookmark bar. All of it lives outside the
              WebView2 host's layout slot; native HWND content cannot be overlaid. -->
-        <Border DockPanel.Dock="Top" Padding="8,6,8,0" Background="{DynamicResource TabStripBg}">
+        <Border x:Name="TabStripChrome" DockPanel.Dock="Top" Padding="8,6,8,0" Background="{DynamicResource TabStripBg}">
             <DockPanel>
                 <!-- The new-tab button sits at the tail of the strip, after the tabs. -->
                 <Button x:Name="NewTabButton"
@@ -215,7 +215,7 @@
         </Border>
 
         <!-- Toolbar: back/forward/reload - pill omnibox - bookmark star - menu. -->
-        <Border DockPanel.Dock="Top" Padding="8,4" Background="{DynamicResource ToolbarBg}">
+        <Border x:Name="ToolbarChrome" DockPanel.Dock="Top" Padding="8,4" Background="{DynamicResource ToolbarBg}">
             <DockPanel>
                 <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
                     <Button x:Name="BackButton"
@@ -348,7 +348,7 @@
             </DockPanel>
         </Border>
 
-        <Border DockPanel.Dock="Top" Padding="8,2,8,4" Background="{DynamicResource ToolbarBg}">
+        <Border x:Name="BookmarkChrome" DockPanel.Dock="Top" Padding="8,2,8,4" Background="{DynamicResource ToolbarBg}">
             <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
                 <ItemsControl x:Name="BookmarkBar">
                     <ItemsControl.ItemsPanel>

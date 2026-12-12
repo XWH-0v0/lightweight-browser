@@ -9,6 +9,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Web.WebView2.Core;
@@ -122,6 +123,12 @@ public partial class MainWindow : Window, IGovernanceHost
     private bool _sessionSaving;
     private bool _sessionSavePending;
     private bool _windowFullscreen;
+    private bool _contentFullscreen;
+    private string? _contentFullscreenTabId;
+    private WindowState _contentRestoreState;
+    private WindowStyle _contentRestoreStyle;
+    private ResizeMode _contentRestoreResizeMode;
+    private Rect _contentRestoreBounds;
     private WindowState _fullscreenRestoreState = WindowState.Normal;
     private WindowStyle _fullscreenRestoreStyle = WindowStyle.SingleBorderWindow;
     private ResizeMode _fullscreenRestoreResizeMode = ResizeMode.CanResize;
@@ -176,6 +183,7 @@ public partial class MainWindow : Window, IGovernanceHost
             _requestBlocker = new RequestBlocker(onBlocked: OnBlockedRequest);
             _tabs = new TabManager(BrowserHost, OnTabManagerLog, _requestBlocker);
             _tabs.TabsChanged += Tabs_TabsChanged;
+            _tabs.FullScreenChanged += Tabs_FullScreenChanged;
             _tabs.AcceleratorKeyPressed += Tabs_AcceleratorKeyPressed;
 
             _sessionSaveTimer = new DispatcherTimer { Interval = SessionSaveDelay };
@@ -345,9 +353,164 @@ public partial class MainWindow : Window, IGovernanceHost
 
     private void Tabs_TabsChanged()
     {
+        // Content (element) fullscreen belongs to one tab and one live document.
+        // Reconcile on every tab-list change: switching away exits it, a closed
+        // / discarded / hot-restarted fullscreen tab restores the chrome, and
+        // switching to a tab whose document is already fullscreen adopts it.
+        if (_contentFullscreen)
+        {
+            var fsCore = _contentFullscreenTabId is { } fsTab ? _tabs?.GetCore(fsTab) : null;
+            if (fsCore is null || !fsCore.ContainsFullScreenElement)
+            {
+                ExitContentFullscreen();
+            }
+            else if (_tabs?.ActiveTabId != _contentFullscreenTabId)
+            {
+                _ = fsCore.ExecuteScriptAsync("document.exitFullscreen()");
+            }
+        }
+        else if (!_contentFullscreen && _tabs?.ActiveTabId is { } newActive
+            && _tabs.GetCore(newActive)?.ContainsFullScreenElement == true)
+        {
+            EnterContentFullscreen(newActive);
+        }
+
         RefreshTabStrip();
         ScheduleSessionSave();
     }
+
+    /// <summary>
+    /// Host adaptation for document (element) fullscreen: the runtime only
+    /// grants requestFullscreen when the host subscribes to
+    /// <c>ContainsFullScreenElementChanged</c>; without this the bilibili player
+    /// silently fell back to 网页全屏. Entering hides the shell chrome and covers
+    /// the whole monitor (taskbar included); leaving restores the exact prior
+    /// window state and chrome.
+    /// </summary>
+    private void Tabs_FullScreenChanged(string tabId, bool contains)
+    {
+        if (_closing)
+        {
+            return;
+        }
+
+        if (contains && !_contentFullscreen && tabId == _tabs?.ActiveTabId)
+        {
+            EnterContentFullscreen(tabId);
+        }
+        else if (!contains && _contentFullscreen && tabId == _contentFullscreenTabId)
+        {
+            ExitContentFullscreen();
+        }
+    }
+
+    private void EnterContentFullscreen(string tabId)
+    {
+        try
+        {
+            _contentRestoreState = WindowState;
+            _contentRestoreStyle = WindowStyle;
+            _contentRestoreResizeMode = ResizeMode;
+            // RestoreBounds keeps the pre-maximize geometry; Left/Top/Width/Height
+            // report the maximized work-area rect while maximized.
+            _contentRestoreBounds = WindowState == WindowState.Normal
+                ? new Rect(Left, Top, Width, Height)
+                : RestoreBounds;
+
+            if (WindowState != WindowState.Normal)
+            {
+                WindowState = WindowState.Normal;
+            }
+
+            WindowStyle = WindowStyle.None;
+            ResizeMode = ResizeMode.NoResize;
+            TabStripChrome.Visibility = Visibility.Collapsed;
+            ToolbarChrome.Visibility = Visibility.Collapsed;
+            BookmarkChrome.Visibility = Visibility.Collapsed;
+
+            // Cover the monitor including the taskbar: physical rect -> DIPs.
+            var hwnd = new WindowInteropHelper(this).Handle;
+            var monitor = MonitorFromWindow(hwnd, MonitorDefaultToNearest);
+            var info = new MonitorInfo { CbSize = Marshal.SizeOf<MonitorInfo>() };
+            if (GetMonitorInfo(monitor, ref info))
+            {
+                var dpi = VisualTreeHelper.GetDpi(this);
+                Left = info.Monitor.Left / dpi.DpiScaleX;
+                Top = info.Monitor.Top / dpi.DpiScaleY;
+                Width = (info.Monitor.Right - info.Monitor.Left) / dpi.DpiScaleX;
+                Height = (info.Monitor.Bottom - info.Monitor.Top) / dpi.DpiScaleY;
+            }
+            else
+            {
+                WindowState = WindowState.Maximized;
+            }
+
+            _contentFullscreen = true;
+            _contentFullscreenTabId = tabId;
+            Debug.WriteLine($"[shell] content fullscreen enter (tab {tabId})");
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[shell] content fullscreen enter failed: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private void ExitContentFullscreen()
+    {
+        try
+        {
+            TabStripChrome.Visibility = Visibility.Visible;
+            ToolbarChrome.Visibility = Visibility.Visible;
+            BookmarkChrome.Visibility = Visibility.Visible;
+
+            WindowState = WindowState.Normal;
+            WindowStyle = _contentRestoreStyle;
+            ResizeMode = _contentRestoreResizeMode;
+            Left = _contentRestoreBounds.X;
+            Top = _contentRestoreBounds.Y;
+            Width = _contentRestoreBounds.Width;
+            Height = _contentRestoreBounds.Height;
+            if (_contentRestoreState == WindowState.Maximized)
+            {
+                WindowState = WindowState.Maximized;
+            }
+
+            _contentFullscreen = false;
+            _contentFullscreenTabId = null;
+            Debug.WriteLine("[shell] content fullscreen exit");
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[shell] content fullscreen exit failed: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private const uint MonitorDefaultToNearest = 2;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo
+    {
+        public int CbSize;
+        public MonitorRect Monitor;
+        public MonitorRect Work;
+        public uint Flags;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MonitorInfo info);
 
     /// <summary>
     /// Incremental tab-strip refresh: <see cref="TabStripDiff"/> reconciles the
@@ -858,6 +1021,13 @@ public partial class MainWindow : Window, IGovernanceHost
     /// </summary>
     private void ToggleWindowFullscreen()
     {
+        // Content (element) fullscreen owns the window geometry; F11 must not
+        // fight it. ESC / the player's exit restores first.
+        if (_contentFullscreen)
+        {
+            return;
+        }
+
         try
         {
             if (!_windowFullscreen)

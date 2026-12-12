@@ -96,6 +96,15 @@ public sealed class TabManager : IDisposable
     /// </summary>
     public event Action<CoreWebView2AcceleratorKeyPressedEventArgs>? AcceleratorKeyPressed;
 
+    /// <summary>
+    /// Raised when a tab's document enters/leaves element fullscreen
+    /// (<c>CoreWebView2.ContainsFullScreenElement</c>). The shell adapts its
+    /// chrome and window geometry; without a host subscriber the runtime
+    /// refuses the page's requestFullscreen (final batch: bilibili 全屏 fell
+    /// back to 网页全屏).
+    /// </summary>
+    public event Action<string, bool>? FullScreenChanged;
+
     /// <summary>Ordered snapshot of the tab list.</summary>
     public IReadOnlyList<TabRecord> Tabs => _entries.Select(entry => entry.Record).ToArray();
 
@@ -824,7 +833,30 @@ public sealed class TabManager : IDisposable
         // bug. Attached here so initial creation, rebuild and hot-restart
         // adoption all cover it.
         core.NewWindowRequested += (_, e) => OnNewWindowRequested(e);
+        core.ContainsFullScreenElementChanged += (_, _) => OnFullScreenChanged(entry, core);
         controller.AcceleratorKeyPressed += (_, e) => OnAcceleratorKeyPressed(entry, e);
+    }
+
+    private void OnFullScreenChanged(TabEntry entry, CoreWebView2 core)
+    {
+        if (entry.Closed || _disposed)
+        {
+            return;
+        }
+
+        bool contains;
+        try
+        {
+            contains = core.ContainsFullScreenElement;
+        }
+        catch (Exception ex)
+        {
+            Log($"tab {entry.Record.TabId} fullscreen state read failed: {ex.GetType().Name}: {ex.Message}");
+            return;
+        }
+
+        Log($"tab {entry.Record.TabId} fullscreen element={contains}");
+        FullScreenChanged?.Invoke(entry.Record.TabId, contains);
     }
 
     /// <summary>
