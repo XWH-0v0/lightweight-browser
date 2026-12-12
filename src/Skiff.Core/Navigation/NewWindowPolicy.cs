@@ -21,4 +21,16 @@ public static class NewWindowPolicy
     /// </summary>
     public static string ResolveTargetUri(string? requestedUri) =>
         string.IsNullOrWhiteSpace(requestedUri) ? BlankUrl : requestedUri;
+
+    /// <summary>
+    /// Whether the new-window fallback navigation should fire: only for a real
+    /// target whose navigation never started. A blank target is legitimately
+    /// blank — the opener may already have written into it through the returned
+    /// WindowProxy (<c>document.write</c> fires no NavigationStarting), so
+    /// re-navigating it would wipe that content (final-review F3).
+    /// </summary>
+    public static bool ShouldFallbackNavigate(string? targetUri, bool navigationStarted) =>
+        !navigationStarted
+        && !string.IsNullOrWhiteSpace(targetUri)
+        && !string.Equals(targetUri, BlankUrl, StringComparison.OrdinalIgnoreCase);
 }

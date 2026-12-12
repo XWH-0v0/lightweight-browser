@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using Microsoft.Web.WebView2.Core;
 using Skiff.Core.Navigation;
+using Skiff.Core.Shell;
 using DrawingRectangle = System.Drawing.Rectangle;
 
 namespace Skiff.Services;
@@ -61,6 +62,7 @@ public sealed class TabManager : IDisposable
     private readonly Action<string> _log;
     private readonly RequestBlocker? _requestBlocker;
     private readonly List<TabEntry> _entries = [];
+    private readonly OnceGuard<CoreWebView2Controller> _eventsAttached = new();
     private string? _activeTabId;
     private bool _disposed;
 
@@ -538,6 +540,7 @@ public sealed class TabManager : IDisposable
             }
 
             CloseController(controller);
+            ReleaseTheaterCrop(entry);
             if (!entry.Closed && !_disposed)
             {
                 entry.Controller = null;
@@ -784,6 +787,7 @@ public sealed class TabManager : IDisposable
             }
 
             CloseController(controller);
+            ReleaseTheaterCrop(entry);
             if (!entry.Closed && !_disposed)
             {
                 entry.Title = "初始化失败";
@@ -794,6 +798,16 @@ public sealed class TabManager : IDisposable
 
     private void AttachControllerEvents(TabEntry entry, CoreWebView2Controller controller)
     {
+        // Exactly once per controller reference: a hot-restart rollback re-adopts
+        // the SAME still-live controller, and a second event set would open two
+        // tabs per new-window click and close two tabs per Ctrl+W (final-review
+        // F2). The handlers capture the tab entry, which survives re-adoption.
+        if (!_eventsAttached.TryMark(controller))
+        {
+            Log($"tab {entry.Record.TabId} events already attached to this controller; skip");
+            return;
+        }
+
         var core = controller.CoreWebView2!;
         core.SourceChanged += (_, _) =>
         {
@@ -917,6 +931,7 @@ public sealed class TabManager : IDisposable
             }
 
             CloseController(controller);
+            ReleaseTheaterCrop(entry);
             if (!entry.Closed && !_disposed)
             {
                 entry.Controller = null;
@@ -953,7 +968,8 @@ public sealed class TabManager : IDisposable
             core.NavigationStarting -= OnStarting;
         }
 
-        if (navigated || entry.Closed || _disposed || !ReferenceEquals(entry.Controller?.CoreWebView2, core))
+        if (!NewWindowPolicy.ShouldFallbackNavigate(uri, navigated)
+            || entry.Closed || _disposed || !ReferenceEquals(entry.Controller?.CoreWebView2, core))
         {
             return;
         }
@@ -1122,9 +1138,7 @@ public sealed class TabManager : IDisposable
 
     private void DisposeEntry(TabEntry entry)
     {
-        var theater = entry.TheaterCrop;
-        entry.TheaterCrop = null;
-        theater?.Dispose();
+        ReleaseTheaterCrop(entry);
 
         var monitor = entry.Monitor;
         entry.Monitor = null;
@@ -1144,6 +1158,18 @@ public sealed class TabManager : IDisposable
         entry.Controller = null;
         entry.MainFrameId = 0;
         CloseController(controller);
+    }
+
+    /// <summary>
+    /// Detaches and disposes the tab's theater-crop injector (final-review F4:
+    /// a failed initialization must not leave it subscribed to the closed core;
+    /// a later rebuild would otherwise replace it without Dispose). Idempotent.
+    /// </summary>
+    private static void ReleaseTheaterCrop(TabEntry entry)
+    {
+        var theater = entry.TheaterCrop;
+        entry.TheaterCrop = null;
+        theater?.Dispose();
     }
 
     private void CloseController(CoreWebView2Controller? controller)
