@@ -58,3 +58,19 @@
 - 开放观察项：O1（warm 重启后暂停态，单次）、O2（纯滚动不触发 save，既有）、M15 时序竞态（未显现）——均入 ledger 终审分诊，不阻塞。
 - 用户会话已恢复 drill 前备份（`D:\DSH_test\session-backup-pre-hardening.json`）；settings 未动；Skiff 实例已优雅关闭。
 - drill 工件：`D:\DSH_test\{hardening-export.csv, lifecycle-hardening.txt, skiff-hardening\, cdp-drill.ps1, uia-drill.ps1, session-backup-pre-hardening.json}`。
+
+## 5. 终审与单修复波（2026-12-12 12:5x–13:0x）
+
+- 全分支终审（会话模型，R8）：**With fixes**，无 Critical；3 项合并前必修 + 27 项 minors 分诊（M12 drop，余 carry；O1/O2 入 M2 观察）。
+- 修复波 **e697e04**（单提交，7 文件 +49/−27）：
+  - I-1：RestoreSession 成功路径 seed `_scrollCache.Update(record.TabId, clamped)`；TabManager.RestoreScrollAsync 成功后 fire TabsChanged 重臂 save（无订阅回环）。
+  - I-2：ProcessKillService 两个 Try* reader 改无过滤 catch（fail-safe 拒杀方向）。
+  - I-3：活体分类移 Core `ProcessKindClassifier.ByLiveCommandLine(string?)`（空白→null / 无 --type=→Browser / 否则委托），6 个 failing-first 测试；服务私有 helper 删除。
+  - 顺带：M13 冷重启捕获传 Log；M16 ScrollCapture doc 补冷重启消费者；M3 线程仿射注释。
+- 测试：**326/326 绿**（320+6），build 0 警告 0 错误。
+- scoped 复审：**全 ADDRESSED，无新 Critical/Important**。范围外观察：慢页首个 debounced 捕获仍可能先于 restore 捕获 0 覆盖 seed（残留窗口 ≲1s，非本 diff 引入）→ **裁定 park 入 M2 观察（与 O2 同族，彻底修需捕获语义变更：pending scroll 消费前抑制捕获）**。
+- **I-1 针对性真机 drill（修复波构建，seam 流程同 §2）— PASS**：
+  1. 设置 session scrollY=1500（MDN，标题变更触发 save）→ 优雅关窗保持 1500。
+  2. **立即关窗**：启动后 993ms restore 完成即关窗（赶在首个 1s save tick 前）→ session 仍 **1500**（修复前此流程确定性写 0）。
+  3. 再启动 → scrollY=1500 精确恢复；restore 后 re-arm save 落盘仍 1500。
+- 干净构建重发布（无 seam）：65,619,082 B（13:03:49）；用户会话已恢复备份；Skiff 已优雅关闭；git 树干净。
