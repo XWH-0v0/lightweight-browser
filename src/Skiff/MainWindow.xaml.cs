@@ -49,17 +49,6 @@ public partial class MainWindow : Window, IGovernanceHost
     /// </summary>
     private static readonly TimeSpan SessionScrollCaptureTimeout = TimeSpan.FromSeconds(2);
 
-    /// <summary>
-    /// Tab id written for sampled processes the frame map attributes to no tab
-    /// (browser/GPU/utility, and renderer processes without an active frame).
-    /// Shared pids keep their first owning tab id and carry
-    /// <c>shared=&lt;tab|tab&gt;</c> in the row's Event column.
-    /// </summary>
-    private const string EnvironmentTabId = "environment";
-
-    /// <summary>Diagnostics event kind of a page longtask window row.</summary>
-    private const string LongTaskKind = "LongTask";
-
     private const int VkControl = 0x11;
     private const int VkMenu = 0x12;
     private const int VkShift = 0x10;
@@ -1538,30 +1527,8 @@ public partial class MainWindow : Window, IGovernanceHost
     /// </remarks>
     private void AppendDiagnosticsRows(DateTimeOffset at, IReadOnlyList<ProcessSample> samples)
     {
-        var rows = new List<DiagRow>(samples.Count + 4);
         var frameMap = _processAccounting?.FrameMap ?? new Dictionary<string, IReadOnlyList<int>>();
-
-        foreach (var sample in samples)
-        {
-            var owners = new List<string>();
-            foreach (var (tabId, pids) in frameMap)
-            {
-                foreach (var pid in pids)
-                {
-                    if (pid == sample.Pid)
-                    {
-                        owners.Add(tabId);
-                        break;
-                    }
-                }
-            }
-
-            var tab = owners.Count > 0 ? owners[0] : EnvironmentTabId;
-            var detail = owners.Count > 1
-                ? "shared=" + string.Join("|", owners)
-                : string.Empty;
-            rows.Add(new DiagRow(at, tab, sample.Pid, sample.Kind.ToString(), sample.PrivateBytes, detail));
-        }
+        var reports = new List<LongTaskReport>();
 
         if (_tabs is not null)
         {
@@ -1576,17 +1543,11 @@ public partial class MainWindow : Window, IGovernanceHost
                 }
 
                 var pid = frameMap.TryGetValue(tab.TabId, out var pids) && pids.Count > 0 ? pids[0] : 0;
-                rows.Add(new DiagRow(
-                    at,
-                    tab.TabId,
-                    pid,
-                    LongTaskKind,
-                    0,
-                    $"count={count},totalMs={totalMs.ToString("F1", CultureInfo.InvariantCulture)}"));
+                reports.Add(new LongTaskReport(tab.TabId, pid, count, totalMs));
             }
         }
 
-        _diagnostics.Append(rows);
+        _diagnostics.Append(DiagnosticsRows.Build(at, samples, frameMap, reports));
     }
 
     private static string FormatMegabytes(long bytes) =>
