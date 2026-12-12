@@ -27,7 +27,11 @@
             <Setter Property="Background" Value="Transparent" />
         </Style>
 
-        <!-- Tab close: hidden until the tab is hovered or active (Chrome behaviour). -->
+        <!-- Tab close: visually hidden until the tab is hovered or active (Chrome
+             behaviour), but the 18px square plus its margin always keeps its layout
+             slot so showing the button never widens the tab and pushes its
+             neighbours. Opacity/IsHitTestVisible replace Visibility for that
+             reason: a Collapsed element is taken out of layout. -->
         <Style x:Key="TabCloseButtonStyle" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
             <Setter Property="Width" Value="18" />
             <Setter Property="Height" Value="18" />
@@ -36,14 +40,17 @@
             <Setter Property="Background" Value="Transparent" />
             <Setter Property="Focusable" Value="False" />
             <Setter Property="VerticalAlignment" Value="Center" />
-            <Setter Property="Visibility" Value="Collapsed" />
+            <Setter Property="Opacity" Value="0" />
+            <Setter Property="IsHitTestVisible" Value="False" />
             <Style.Triggers>
                 <DataTrigger Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType={x:Type Border}}}"
                              Value="True">
-                    <Setter Property="Visibility" Value="Visible" />
+                    <Setter Property="Opacity" Value="1" />
+                    <Setter Property="IsHitTestVisible" Value="True" />
                 </DataTrigger>
                 <DataTrigger Binding="{Binding IsActive}" Value="True">
-                    <Setter Property="Visibility" Value="Visible" />
+                    <Setter Property="Opacity" Value="1" />
+                    <Setter Property="IsHitTestVisible" Value="True" />
                 </DataTrigger>
             </Style.Triggers>
         </Style>

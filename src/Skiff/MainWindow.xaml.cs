@@ -284,6 +284,7 @@ public partial class MainWindow : Window, IGovernanceHost
         _hotRestart?.CancelInflight();
         _sessionSaveTimer?.Stop();
         _memoryTimer?.Stop();
+        _bubbleTimer?.Stop();
         _lifecycle?.Dispose();
 
         // Persist the final tab list (including an empty one) and release every

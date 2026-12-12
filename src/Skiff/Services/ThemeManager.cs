@@ -65,7 +65,8 @@ public static class ThemeManager
     public static string Current { get; private set; } = LightMode;
 
     /// <summary>
-    /// Raised on the UI thread whenever <see cref="Apply"/> runs, so listeners
+    /// Raised on the UI thread only when the configured mode or effective theme
+    /// actually changes, so listeners
     /// (settings window link-up, WebView2 host background broadcast) can react
     /// to a theme change without polling <see cref="Current"/>.
     /// </summary>
@@ -161,7 +162,9 @@ public static class ThemeManager
         try
         {
             var path = SkiffPaths.SettingsPath;
-            var settings = SkiffSettings.Load(path) with { Theme = Mode };
+            // Persist the normalized argument rather than Mode: a future off-thread
+            // caller must not read a stale value that a queued Apply has not written yet.
+            var settings = SkiffSettings.Load(path) with { Theme = SkiffSettings.NormalizeTheme(mode) };
             settings.Save(path);
         }
         catch (Exception ex)
