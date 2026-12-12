@@ -57,6 +57,18 @@ drill 期间曾出现 runner 挂起：根因为 PS 5.1 `ConvertTo-Json` 对 `Get
 - Minor 延迟（携带清单见 workspace 交接补记）：① rollback re-adopt 重复挂 NewWindowRequested（极罕见路径，一次点击双开标签；建议 ConditionalWeakTable 幂等守卫，顺带修既有 AcceleratorKeyPressed 重复）；② 2s 导航兜底对 about:blank 目标可能抹掉 opener 写入内容（建议 blank 目标跳过兜底）；③ 新窗口失败路径 entry.TheaterCrop 未置空（closed core 无事件，实际无害）。
 - 结论：**Safe to merge with fixes** → Important 已修，无 Critical。
 
-## 7. 结论
+## 7. Minors 修复波（用户指示：不留延迟项，2026-12-12 晚）
 
-新窗口问题根因修复并真机验证；高内存流畅度三项优化（UI 增量刷新 / 探针降频 / 压力加速回收）落地，测试与冒烟全绿。分支待合并（未 push）。
+提交 `fix: final-review minors F2-F4`。测试 **380/380**（368 + OnceGuard 5 + ShouldFallbackNavigate 7），build 0 警告 0 错误。
+
+| 发现 | 修复 | 验证 |
+|---|---|---|
+| F2 rollback re-adopt 重复挂事件（双开标签/Ctrl+W 双关） | Core `Shell/OnceGuard<TKey>`（CWT 引用同一性守卫，仿 RequestBlocker）；`AttachControllerEvents` 每控制器恰挂一次 | OnceGuard 5 测试 RED→GREEN；真机：点击视频恰开 1 新标签（守卫未误伤正常路径） |
+| F3 2s 兜底 Navigate 可抹掉 opener 写入的 about:blank 内容 | Core `NewWindowPolicy.ShouldFallbackNavigate`：blank/空白/已导航目标一律不兜底 | 7 测试 RED→GREEN；真机：window.open('') 写入 4s 后读回 `hello-from-opener` 完好 |
+| F4 失败路径 entry.TheaterCrop 未清理 | `ReleaseTheaterCrop` helper，三处 catch（新窗口/初始化/重建）与 DisposeEntry 统一 | 构建 + 全量测试；Dispose 幂等（TheaterCropInjector._disposed） |
+
+回归 drill（同 R10 流程，seam 用后还原）：会话恢复 3 标签正常；点击视频 → 4 标签 1 窗口前台激活；blank 写入存活；Ctrl+W 恰关 1 标签邻位激活。F2 的 rollback 触发路径（Close 抛错+verify 失败）无法真机强制，由守卫单测 + 代码路径审查覆盖。
+
+## 8. 结论
+
+新窗口问题根因修复并真机验证；高内存流畅度三项优化（UI 增量刷新 / 探针降频 / 压力加速回收）落地；终审 Important + 全部 Minors 已修复，测试与冒烟全绿。分支待合并（未 push）。
