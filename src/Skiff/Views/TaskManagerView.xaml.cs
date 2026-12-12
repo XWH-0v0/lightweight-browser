@@ -1,5 +1,4 @@
 using System.Collections.ObjectModel;
-using System.Diagnostics;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
@@ -181,7 +180,8 @@ public partial class TaskManagerView : Window
                     KindLabel(sample.Kind),
                     TabBadge.FormatMegabytes(sample.PrivateBytes),
                     ownerText,
-                    shared ? TabBadge.SharedMarker : string.Empty);
+                    shared ? TabBadge.SharedMarker : string.Empty,
+                    sample.At);
             })
             .ToArray();
 
@@ -243,7 +243,7 @@ public partial class TaskManagerView : Window
         }
     }
 
-    private void EndProcessButton_Click(object sender, RoutedEventArgs e)
+    private async void EndProcessButton_Click(object sender, RoutedEventArgs e)
     {
         if (ProcessGrid.SelectedItem is not TaskManagerProcessRow row)
         {
@@ -269,20 +269,10 @@ public partial class TaskManagerView : Window
             return;
         }
 
-        try
-        {
-            using var process = Process.GetProcessById(row.Pid);
-            process.Kill();
-            StatusText.Text = $"已结束 PID {row.Pid}；进程列表在下次 10s 采样后更新。";
-        }
-        catch (ArgumentException)
-        {
-            StatusText.Text = "该进程已经退出。";
-        }
-        catch (Exception ex)
-        {
-            StatusText.Text = $"结束进程失败：{ex.Message}";
-        }
+        // The row can be up to one 10s sample old, so the service re-verifies the
+        // live name/start-time/kind inside its own background work item (and maps
+        // every failure to a status line) before killing anything.
+        StatusText.Text = await ProcessKillService.EndAuxProcessAsync(row.Pid, row.Kind, row.At);
     }
 
     /// <summary>
@@ -322,13 +312,18 @@ public partial class TaskManagerView : Window
 }
 
 /// <summary>One process row; <see cref="SharedMarker"/> is "*" when several tabs own the pid.</summary>
+/// <param name="At">
+/// When the row's sample was taken; the kill guard refuses a live process that
+/// started after it (pid reuse).
+/// </param>
 public sealed record TaskManagerProcessRow(
     int Pid,
     ProcessKind Kind,
     string KindLabel,
     string Memory,
     string Owners,
-    string SharedMarker);
+    string SharedMarker,
+    DateTimeOffset At);
 
 /// <summary>One tab-selector entry for the manual hot restart.</summary>
 public sealed record TaskManagerTabOption(string TabId, string Display);

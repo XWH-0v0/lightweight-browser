@@ -260,25 +260,8 @@ public sealed class ProcessAccounting : IProcessAccounting
         return processes;
     }
 
-    private static ProcessKind ClassifyByCommandLine(string commandLine)
-    {
-        if (commandLine.Contains("--type=renderer", StringComparison.OrdinalIgnoreCase))
-        {
-            return ProcessKind.Renderer;
-        }
-
-        if (commandLine.Contains("--type=gpu-process", StringComparison.OrdinalIgnoreCase))
-        {
-            return ProcessKind.Gpu;
-        }
-
-        if (commandLine.Contains("--type=utility", StringComparison.OrdinalIgnoreCase))
-        {
-            return ProcessKind.Utility;
-        }
-
-        return ProcessKind.Other;
-    }
+    private static ProcessKind ClassifyByCommandLine(string commandLine) =>
+        ProcessKindClassifier.ByCommandLine(commandLine);
 
     private static ProcessKind MapKind(CoreWebView2ProcessKind kind) => kind switch
     {
