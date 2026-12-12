@@ -34,7 +34,25 @@
 - `dotnet test tests/Skiff.Core.Tests` **387/387**（380 + LoadProgressModel 7）；build 0 警告 0 错误。
 - 工件：D:\DSH_test\skiff-newwindow\{prog-1..3.png,scan-progress.py,progress-shots.ps1,btn-diag.js,fs-trace.txt}。
 
-## 4. 已知限制
+## 4. 最大化态真全屏补完（用户裁定：全屏必须含任务栏，不留限制）
 
-- 最大化态全屏覆盖工作区（任务栏可见）；普通态整屏。
+前版最大化态仅覆盖工作区（任务栏可见）被用户否决。补完方案：**不做 WindowState 转换**（WPF 异步还原级联是 grant 中止根因），改挂 `WM_WINDOWPOSCHANGING` 钩子：cover 期间把每次提议窗口矩形强制为监视器矩形（含任务栏），WPF 内部状态不变；exit 停钩子并显式还原捕获的 WindowState（cover 期间 WPF 会因外部 resize 把内部状态翻成 Normal）。
+
+两个实现陷阱（已修）：
+- 钩子注册点在 async init 内，`SourceInitialized` 早已 fired → 钩子从未挂上（几何偏差 2062×1115 的来源）。改为 ctor 同步路径立即尝试挂接 + SourceInitialized 兜底（`EnsureFullscreenHook` 幂等）。
+- exit cover 分支须显式 `WindowState = _contentRestoreState`，否则停在 Normal+监视器矩形的卡死态。
+
+真机验证（最终构建）：
+| 项 | 结果 |
+|---|---|
+| 最大化→全屏 | 窗口矩形=(0,0,2560,1440)=监视器矩形；截图整屏无任务栏无 chrome；probe 2048×1150 ✅ |
+| 最大化 ESC | zoomed=True、工作区矩形(-9,-9,2569,1389)、chrome 还原 ✅ |
+| 普通→全屏 | probe 2048×1150 整屏；trace normal-full ✅ |
+| 普通 ESC | 精确还原进入前矩形 (530,190,2030,1190) ✅ |
+| F11 期间 | no-op，全屏保持 ✅ |
+
+## 5. 已知限制（修订后）
+
 - 每集 ~2.5s 站点重构冻结（站点成本，见前批报告）；DND 语义不变。
+- 内容全屏期间标签条隐藏，切标签需先 ESC（与 Chrome 鼠标流一致）。
+- 关闭最后一个标签退出应用（既有行为）。
