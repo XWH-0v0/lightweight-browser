@@ -1,17 +1,19 @@
 # 轻舟 Skiff
 
 个人自用 Windows 轻量浏览器（Win10/11 x64）：**WebView2 轻壳 + 标签内存治理**。
-当前版本 **v0.4.1（全屏承接 + 流畅度二批）**：播放器真全屏由宿主承接（隐藏 chrome、覆盖整屏、ESC/切标签精确还原）；探针可见播放页降频（移除每秒强制布局）。承 v0.4.0：新窗口→新标签、标签条增量刷新、内存压力加速回收；Chrome 式外壳 + 明/暗/跟随系统主题；三态标签生命周期、状态保持热重启、per-tab 内存归属与诊断、请求拦截、设置 UI、自包含单文件发布。
+当前版本 **v0.4.2（加载进度条 + 最大化全屏修复）**：Chrome 式页面加载进度条（起步跳变→creep→完成冲满淡出，每标签独立、主题跟随）；最大化窗口下播放器真全屏修复（延迟 chrome 适配 + 消息钩子解除 WPF 最大化对抗）。承 v0.4.1：真全屏宿主承接、探针可见页降频；v0.4.0：新窗口→新标签、标签条增量刷新、内存压力加速回收；Chrome 式外壳 + 明/暗/跟随系统主题；三态标签生命周期、状态保持热重启、per-tab 内存归属与诊断、请求拦截、设置 UI、自包含单文件发布。
 M2（libmpv 原生剧场 / ASS 弹幕 / 流提取）另行计划。
 
 ## 安装与运行
 
-- 下载 [Releases](https://github.com/XWH-0v0/lightweight-browser/releases) 中的 `Skiff-0.4.1-win-x64.exe`（自包含 .NET 10；需系统已装 **WebView2 Evergreen Runtime**，Win10/11 一般自带），双击运行。
+- 下载 [Releases](https://github.com/XWH-0v0/lightweight-browser/releases) 中的 `Skiff-0.4.2-win-x64.exe`（自包含 .NET 10；需系统已装 **WebView2 Evergreen Runtime**，Win10/11 一般自带），双击运行。
 - 校验和见 release 附件 `SHA256SUMS.txt`。
 - 数据目录：`%LOCALAPPDATA%\Skiff\`（UDF / session / settings / bookmarks）；旧版配置直接兼容。
 
 ## 功能
 
+- **加载进度条（v0.4.2）**：Chrome 式曲线（纯 Core 模型：跳变→渐近 creep 80%→完成 250ms 冲满→300ms 淡出）；常驻 3px 行不引起页面跳动；每标签独立、切标签跟随；SPA 同文档导航不触发；Accent 主题色自动跟随明暗。
+- **最大化全屏修复（v0.4.2）**：chrome/几何适配延迟至运行时全屏过渡 settle；消息钩子在运行时移动宿主窗口时解除 WPF 最大化对抗；最大化态真全屏覆盖工作区、ESC 还原最大化；普通态整屏含任务栏。
 - **真全屏宿主承接（v0.4.1）**：订阅 `ContainsFullScreenElementChanged`（无订阅时运行时拒绝网页全屏请求）；进入隐藏 chrome 并覆盖含任务栏的整屏，ESC/切标签/关标签精确还原窗口几何；F11 不冲突；进入被运行时中止时守卫自动还原并提示。
 - **探针可见页降频（v0.4.1）**：主视频缓存复用到可见播放页，布局扫描每 5 tick；表单扫描仅在可见且无播放主视频时保持 1s；音频/采集豁免信号 1s 不变。
 - **新窗口→新标签（v0.4.0）**：`target=_blank` 与 `window.open` 统一开为本窗口新标签并前台激活；保留 `window.open` 返回句柄语义（opener 可写入）；新标签纳入生命周期治理。
@@ -53,8 +55,8 @@ docs/validation/    M0/M1 真机验证与验收 + hardening/UI 主题化/新窗�
 ## 文档地图
 
 - 设计书：`docs/specs/2026-12-10-lightweight-browser-design.md`、`docs/specs/2026-12-12-skiff-ui-theme-design.md`
-- 验证/验收：`docs/validation/m0-gate.md`、`m1-acceptance.md`、`2026-12-12-hardening-batch.md`、`2026-12-12-ui-theme.md`、`2026-12-12-new-window-perf.md`、`2026-12-12-fullscreen-smoothness.md`
-- 工作区（不在本仓库）：`docs/lightweight-browser-docs/` 下 m0-m1 / hardening / ui-theme / new-window-perf 计划与交接、`2026-12-12-skiff-progress-handover.md`（**恢复工作入口**；审计修正稿见 `fixed/`）、v0.1.0–v0.4.1 release notes
+- 验证/验收：`docs/validation/m0-gate.md`、`m1-acceptance.md`、`2026-12-12-hardening-batch.md`、`2026-12-12-ui-theme.md`、`2026-12-12-new-window-perf.md`、`2026-12-12-fullscreen-smoothness.md`、`2026-12-12-progress-bar-maxfs.md`
+- 工作区（不在本仓库）：`docs/lightweight-browser-docs/` 下 m0-m1 / hardening / ui-theme / new-window-perf 计划与交接、`2026-12-12-skiff-progress-handover.md`（**恢复工作入口**；审计修正稿见 `fixed/`）、v0.1.0–v0.4.2 release notes
 
 ## 硬约束（摘自设计书）
 
