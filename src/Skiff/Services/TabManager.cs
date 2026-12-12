@@ -105,6 +105,23 @@ public sealed class TabManager : IDisposable
     /// </summary>
     public event Action<string, bool>? FullScreenChanged;
 
+    /// <summary>
+    /// Raised when a tab starts (true) or finishes (false) a real navigation.
+    /// Same-document SPA navigations raise no NavigationStarting and therefore
+    /// no event — the load progress bar stays quiet, Chrome-like.
+    /// </summary>
+    public event Action<string, bool>? LoadingChanged;
+
+    /// <summary>
+    /// Navigation timestamps of one tab for the load progress model; unknown
+    /// tabs and discarded tabs report (null, null) = no bar.
+    /// </summary>
+    public (DateTimeOffset? Started, DateTimeOffset? Completed) GetLoadTimes(string tabId)
+    {
+        var entry = Find(tabId);
+        return entry is null ? (null, null) : (entry.LoadStartedAt, entry.LoadCompletedAt);
+    }
+
     /// <summary>Ordered snapshot of the tab list.</summary>
     public IReadOnlyList<TabRecord> Tabs => _entries.Select(entry => entry.Record).ToArray();
 
@@ -447,6 +464,8 @@ public sealed class TabManager : IDisposable
 
         DisposeEntry(entry);
         entry.Discarded = true;
+        entry.LoadStartedAt = null;
+        entry.LoadCompletedAt = null;
         Log($"tab {tabId} discarded: controller released, entry kept ({entry.Record.Url})");
         TabsChanged?.Invoke();
         return true;
@@ -834,6 +853,27 @@ public sealed class TabManager : IDisposable
         // adoption all cover it.
         core.NewWindowRequested += (_, e) => OnNewWindowRequested(e);
         core.ContainsFullScreenElementChanged += (_, _) => OnFullScreenChanged(entry, core);
+        core.NavigationStarting += (_, _) =>
+        {
+            if (entry.Closed || _disposed)
+            {
+                return;
+            }
+
+            entry.LoadStartedAt = DateTimeOffset.UtcNow;
+            entry.LoadCompletedAt = null;
+            LoadingChanged?.Invoke(entry.Record.TabId, true);
+        };
+        core.NavigationCompleted += (_, _) =>
+        {
+            if (entry.Closed || _disposed)
+            {
+                return;
+            }
+
+            entry.LoadCompletedAt = DateTimeOffset.UtcNow;
+            LoadingChanged?.Invoke(entry.Record.TabId, false);
+        };
         controller.AcceleratorKeyPressed += (_, e) => OnAcceleratorKeyPressed(entry, e);
     }
 
@@ -1280,6 +1320,12 @@ public sealed class TabManager : IDisposable
 
         /// <summary>True while the controller was released by <see cref="DiscardTab"/>.</summary>
         public bool Discarded { get; set; }
+
+        /// <summary>Start of the current/last real navigation; null = no bar.</summary>
+        public DateTimeOffset? LoadStartedAt;
+
+        /// <summary>Completion of the current/last real navigation; null = loading.</summary>
+        public DateTimeOffset? LoadCompletedAt;
 
         /// <summary>
         /// Persisted vertical offset to restore after the first navigation.

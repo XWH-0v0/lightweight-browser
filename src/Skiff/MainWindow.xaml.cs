@@ -108,6 +108,9 @@ public partial class MainWindow : Window, IGovernanceHost
     private DispatcherTimer? _memoryTimer;
     private DispatcherTimer? _sessionSaveTimer;
     private DispatcherTimer? _bubbleTimer;
+    private DispatcherTimer? _loadProgressTimer;
+    private double _lastLoadWidth = -1;
+    private double _lastLoadOpacity = -1;
     private bool _samplingMemory;
     private TabManager? _tabs;
     private LifecycleEngine? _lifecycle;
@@ -184,6 +187,10 @@ public partial class MainWindow : Window, IGovernanceHost
             _tabs = new TabManager(BrowserHost, OnTabManagerLog, _requestBlocker);
             _tabs.TabsChanged += Tabs_TabsChanged;
             _tabs.FullScreenChanged += Tabs_FullScreenChanged;
+            _tabs.LoadingChanged += (_, _) => UpdateLoadProgress();
+            _loadProgressTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(30) };
+            _loadProgressTimer.Tick += (_, _) => UpdateLoadProgress();
+            _loadProgressTimer.Start();
             _tabs.AcceleratorKeyPressed += Tabs_AcceleratorKeyPressed;
 
             _sessionSaveTimer = new DispatcherTimer { Interval = SessionSaveDelay };
@@ -294,6 +301,7 @@ public partial class MainWindow : Window, IGovernanceHost
         _sessionSaveTimer?.Stop();
         _memoryTimer?.Stop();
         _bubbleTimer?.Stop();
+        _loadProgressTimer?.Stop();
         _lifecycle?.Dispose();
 
         // Persist the final tab list (including an empty one) and release every
@@ -377,6 +385,35 @@ public partial class MainWindow : Window, IGovernanceHost
 
         RefreshTabStrip();
         ScheduleSessionSave();
+        UpdateLoadProgress();
+    }
+
+    /// <summary>
+    /// Paints the active tab's load progress frame from the pure Core model.
+    /// Skips unchanged frames so the 30ms timer does not invalidate layout
+    /// while idle; the reserved 3px row keeps the page from shifting.
+    /// </summary>
+    private void UpdateLoadProgress()
+    {
+        if (_closing || _tabs is null)
+        {
+            return;
+        }
+
+        var active = _tabs.ActiveTabId;
+        var (started, completed) = active is null ? (null, null) : _tabs.GetLoadTimes(active);
+        var snapshot = LoadProgressModel.Compute(started, completed, DateTimeOffset.UtcNow);
+        var width = snapshot.Visible ? snapshot.Fraction * LoadProgressRow.ActualWidth : 0;
+
+        if (Math.Abs(width - _lastLoadWidth) < 0.5 && Math.Abs(snapshot.Opacity - _lastLoadOpacity) < 0.01)
+        {
+            return;
+        }
+
+        _lastLoadWidth = width;
+        _lastLoadOpacity = snapshot.Opacity;
+        LoadProgressBar.Width = width;
+        LoadProgressBar.Opacity = snapshot.Opacity;
     }
 
     /// <summary>

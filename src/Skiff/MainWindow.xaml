@@ -382,6 +382,16 @@
                        TextTrimming="CharacterEllipsis" />
         </Border>
 
+        <!-- Chrome-like load progress: a permanently reserved 3px row (airspace
+             forbids overlaying the HWND-hosted web area); transparent when idle
+             so showing/hiding never shifts the page. -->
+        <Border x:Name="LoadProgressRow" DockPanel.Dock="Top" Height="3" Background="Transparent">
+            <Border x:Name="LoadProgressBar"
+                    HorizontalAlignment="Left"
+                    Width="0"
+                    Opacity="0"
+                    Background="{DynamicResource Accent}" />
+        </Border>
         <services:BrowserSurface x:Name="BrowserHost" />
     </DockPanel>
 </Window>
