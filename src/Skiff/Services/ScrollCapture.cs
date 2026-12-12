@@ -15,13 +15,16 @@ public static class ScrollCapture
 {
     /// <summary>
     /// Returns the page's <c>window.scrollY</c> rounded to an <see cref="int"/>,
-    /// or <c>0</c> when the value is unavailable, non-finite, timed out or the
-    /// page blocks script. Never throws.
+    /// or <c>null</c> when the value is unavailable, non-finite, timed out or the
+    /// page blocks script — never a fabricated <c>0</c>, so a failed capture
+    /// cannot erase a previously captured offset (R29). A successful capture may
+    /// legitimately be <c>0</c> (the page is scrolled to the top). Never throws.
     /// </summary>
     /// <param name="core">The live controller's core.</param>
     /// <param name="timeout">Upper bound for the script round-trip.</param>
     /// <param name="log">Optional diagnostic sink (Debug output by default).</param>
-    public static async Task<int> CaptureAsync(
+    /// <returns>The rounded, clamped offset, or <c>null</c> when unavailable.</returns>
+    public static async Task<int?> CaptureAsync(
         CoreWebView2 core,
         TimeSpan timeout,
         Action<string>? log = null)
@@ -41,13 +44,13 @@ public static class ScrollCapture
                     CancellationToken.None,
                     TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);
-                return 0;
+                return null;
             }
 
             var json = await scriptTask.ConfigureAwait(true);
             if (string.IsNullOrWhiteSpace(json))
             {
-                return 0;
+                return null;
             }
 
             var text = json.Trim('"');
@@ -63,7 +66,7 @@ public static class ScrollCapture
             Log(log, $"[scroll] capture failed: {ex.GetType().Name}: {ex.Message}");
         }
 
-        return 0;
+        return null;
     }
 
     private static void Log(Action<string>? log, string message)

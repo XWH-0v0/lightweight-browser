@@ -467,7 +467,7 @@ public sealed class LifecycleEngine : IDisposable
             }
         }
 
-        var scrollY = await CaptureScrollYAsync(core);
+        var scrollY = await CaptureScrollYAsync(core) ?? 0;
         if (_disposed)
         {
             return "discard:aborted-engine-disposed";
@@ -498,7 +498,7 @@ public sealed class LifecycleEngine : IDisposable
         return $"discard:scrollY={scrollY}";
     }
 
-    private Task<int> CaptureScrollYAsync(CoreWebView2 core) =>
+    private Task<int?> CaptureScrollYAsync(CoreWebView2 core) =>
         ScrollCapture.CaptureAsync(core, ScrollCaptureTimeout, _log);
 
     private async Task<string> RebuildDiscardedAsync(string tabId)

@@ -75,7 +75,7 @@ public partial class MainWindow : Window, IGovernanceHost
     private readonly ObservableCollection<TabItemViewModel> _tabItems = [];
     private readonly ObservableCollection<BookmarkItemViewModel> _bookmarkItems = [];
     private readonly List<Bookmark> _bookmarks = [];
-    private readonly Dictionary<string, int> _scrollYByTab = new(StringComparer.Ordinal);
+    private readonly ScrollOffsetCache _scrollCache = new();
 
     private CoreWebView2Environment? _environment;
     private IProcessAccounting? _processAccounting;
@@ -918,7 +918,7 @@ public partial class MainWindow : Window, IGovernanceHost
             return;
         }
 
-        WriteSession(snapshot);
+        WriteSession(tabs.Tabs);
         PruneScrollCache(tabs);
     }
 
@@ -946,7 +946,7 @@ public partial class MainWindow : Window, IGovernanceHost
                 .Select(tab => new SessionTab(
                     tab.Url,
                     tab.IsPinned,
-                    _scrollYByTab.TryGetValue(tab.TabId, out var scrollY) ? scrollY : 0,
+                    _scrollCache.Get(tab.TabId),
                     TheaterCropped: tab.IsTheaterCropped))
                 .ToArray();
             WriteFileAtomically(SkiffPaths.SessionPath, SessionStore.Serialize(session));
@@ -985,10 +985,10 @@ public partial class MainWindow : Window, IGovernanceHost
     {
         try
         {
-            _scrollYByTab[tabId] = await ScrollCapture.CaptureAsync(
+            _scrollCache.Update(tabId, await ScrollCapture.CaptureAsync(
                 core,
                 SessionScrollCaptureTimeout,
-                message => Debug.WriteLine($"[session] tab {tabId}: {message}"));
+                message => Debug.WriteLine($"[session] tab {tabId}: {message}")));
         }
         catch (Exception ex)
         {
@@ -999,14 +999,7 @@ public partial class MainWindow : Window, IGovernanceHost
 
     private void PruneScrollCache(TabManager tabs)
     {
-        var live = new HashSet<string>(tabs.Tabs.Select(tab => tab.TabId), StringComparer.Ordinal);
-        foreach (var tabId in _scrollYByTab.Keys.ToArray())
-        {
-            if (!live.Contains(tabId))
-            {
-                _scrollYByTab.Remove(tabId);
-            }
-        }
+        _scrollCache.Prune(tabs.Tabs.Select(tab => tab.TabId));
     }
 
     /// <summary>
