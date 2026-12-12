@@ -35,6 +35,8 @@ public partial class DiagnosticsView : Window
     private readonly DiagnosticsLog _log;
     private readonly Func<IReadOnlyList<LifecycleTransition>> _transitions;
     private readonly Func<IReadOnlyList<string>> _restartHistory;
+    private readonly Func<string>? _memorySummary;
+    private readonly Func<string>? _restartProgress;
     private readonly ObservableCollection<DiagMemoryRow> _memoryRows = [];
     private readonly DispatcherTimer _refreshTimer;
     private bool _timelineRefreshQueued;
@@ -43,7 +45,9 @@ public partial class DiagnosticsView : Window
     public DiagnosticsView(
         DiagnosticsLog log,
         Func<IReadOnlyList<LifecycleTransition>> transitions,
-        Func<IReadOnlyList<string>> restartHistory)
+        Func<IReadOnlyList<string>> restartHistory,
+        Func<string>? memorySummary = null,
+        Func<string>? restartProgress = null)
     {
         ArgumentNullException.ThrowIfNull(log);
         ArgumentNullException.ThrowIfNull(transitions);
@@ -53,20 +57,31 @@ public partial class DiagnosticsView : Window
         _log = log;
         _transitions = transitions;
         _restartHistory = restartHistory;
+        _memorySummary = memorySummary;
+        _restartProgress = restartProgress;
         MemoryList.ItemsSource = _memoryRows;
 
         // The buffer only changes on the 10s tick, but restart/lifecycle events
         // can land in between; poll them cheaply and refresh immediately on a
-        // diagnostics append.
+        // diagnostics append. The two governance lines above the timeline are
+        // polled on the same 2s beat.
         _refreshTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _refreshTimer.Tick += RefreshTimer_Tick;
         _log.Changed += Log_Changed;
         Closed += DiagnosticsView_Closed;
+        ThemeManager.Changed += ThemeManager_Changed;
+        WindowThemeHelper.Apply(this);
         _refreshTimer.Start();
         Refresh();
     }
 
-    private void RefreshTimer_Tick(object? sender, EventArgs e) => RefreshEventLog();
+    private void RefreshTimer_Tick(object? sender, EventArgs e)
+    {
+        RefreshEventLog();
+        RefreshGovernanceLines();
+    }
+
+    private void ThemeManager_Changed() => WindowThemeHelper.Apply(this);
 
     private void Log_Changed()
     {
@@ -98,12 +113,27 @@ public partial class DiagnosticsView : Window
         _closed = true;
         _refreshTimer.Stop();
         _log.Changed -= Log_Changed;
+        ThemeManager.Changed -= ThemeManager_Changed;
+        Closed -= DiagnosticsView_Closed;
     }
 
     private void Refresh()
     {
         RefreshMemoryTimeline();
         RefreshEventLog();
+        RefreshGovernanceLines();
+    }
+
+    /// <summary>
+    /// Renders the two governance lines the Chrome-style shell no longer shows:
+    /// the latest memory HUD summary and the technical hot-restart progress. Both
+    /// are providers owned by <see cref="Skiff.MainWindow"/>; a missing provider
+    /// renders an empty line instead of failing the diagnostics window.
+    /// </summary>
+    private void RefreshGovernanceLines()
+    {
+        MemorySummaryText.Text = _memorySummary?.Invoke() ?? string.Empty;
+        RestartProgressText.Text = _restartProgress?.Invoke() ?? string.Empty;
     }
 
     /// <summary>

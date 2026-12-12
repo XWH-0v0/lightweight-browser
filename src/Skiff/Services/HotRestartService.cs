@@ -255,6 +255,10 @@ public sealed class HotRestartService : IRestartServices, IDisposable
             var height = (int)Math.Round(Math.Max(1.0, surface.ActualHeight), MidpointRounding.AwayFromZero);
 
             controller = await _environment.CreateCoreWebView2ControllerAsync(surface.BrowserHostHwnd);
+            // The prewarm controller bypasses TabManager's creation seam, so the
+            // theme's native host background is applied here, before the target
+            // navigation. Otherwise a dark-theme restart would flash white.
+            ApplyHostBackground(controller);
             linked.Token.ThrowIfCancellationRequested();
 
             controller.BoundsMode = CoreWebView2BoundsMode.UseRasterizationScale;
@@ -657,6 +661,28 @@ public sealed class HotRestartService : IRestartServices, IDisposable
         return Task.CompletedTask;
     }
 
+    /// <summary>
+    /// Broadcasts the current theme's native host background to every tracked
+    /// prewarm and swapped-out controller, so a theme switched while a hot
+    /// restart is in flight (or while a swapped controller is still awaiting
+    /// verification/rollback) cannot later flash white. Called by the shell when
+    /// <see cref="ThemeManager.Changed"/> fires; a disposed service owns nothing
+    /// and is a no-op.
+    /// </summary>
+    public void ApplyThemeToPrewarm()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        foreach (var session in _sessions.Values)
+        {
+            ApplyHostBackground(session.Controller);
+            ApplyHostBackground(session.OldController);
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -964,6 +990,31 @@ public sealed class HotRestartService : IRestartServices, IDisposable
     {
         DisposeMonitor(monitor);
         TryCloseController(controller);
+    }
+
+    /// <summary>
+    /// Sets <see cref="CoreWebView2Controller.DefaultBackgroundColor"/> to the
+    /// current theme host background (WPF media colour → WebView2 drawing
+    /// colour). Best effort: a controller closed concurrently must not fail a
+    /// prewarm or a theme broadcast.
+    /// </summary>
+    private void ApplyHostBackground(CoreWebView2Controller? controller)
+    {
+        if (controller is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var color = ThemeManager.HostBackgroundColor;
+            controller.DefaultBackgroundColor =
+                System.Drawing.Color.FromArgb(color.A, color.R, color.G, color.B);
+        }
+        catch (Exception ex)
+        {
+            Log($"host background update failed: {ex.GetType().Name}: {ex.Message}");
+        }
     }
 
     private bool TryCloseController(CoreWebView2Controller? controller)

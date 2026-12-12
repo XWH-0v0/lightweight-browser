@@ -21,11 +21,14 @@ namespace Skiff.Services;
 /// and already-open window without rebuilding them.
 /// </para>
 /// <para>
-/// Threading: <see cref="Apply"/> and <see cref="SetAndPersist"/> must be called
-/// on the UI thread (they touch <see cref="Application.Resources"/>).
-/// <see cref="Changed"/> is always raised on that dispatcher; a
+/// Threading: <see cref="Apply"/> and <see cref="SetAndPersist"/> are expected on
+/// the UI thread (they touch <see cref="Application.Resources"/>);
+/// <see cref="Apply"/> marshals a background call through
+/// <see cref="System.Windows.Threading.Dispatcher.BeginInvoke(Delegate)"/> so a
+/// future off-thread caller can never mutate the resource dictionaries from the
+/// wrong thread. <see cref="Changed"/> is always raised on that dispatcher; a
 /// <c>UserPreferenceChanged</c> notification arriving on a system thread is
-/// marshalled back through <see cref="System.Windows.Threading.Dispatcher.BeginInvoke(Delegate)"/>.
+/// marshalled back the same way.
 /// </para>
 /// </remarks>
 public static class ThemeManager
@@ -98,20 +101,50 @@ public static class ThemeManager
     /// <summary>
     /// Sets the configured mode, resolves it (<c>system</c> reads the registry),
     /// replaces the merged theme dictionary in place and raises
-    /// <see cref="Changed"/>. Must be called on the UI thread.
+    /// <see cref="Changed"/> when the configured mode or the effective theme
+    /// actually changed. Must be called on the UI thread; an off-thread call is
+    /// marshalled to the application dispatcher instead of touching
+    /// <see cref="Application.Resources"/> from the wrong thread.
     /// </summary>
     public static void Apply(string mode)
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is not null && !dispatcher.CheckAccess())
+        {
+            dispatcher.BeginInvoke(new Action(() => Apply(mode)));
+            return;
+        }
+
+        ApplyCore(mode);
+    }
+
+    /// <summary>
+    /// UI-thread body of <see cref="Apply"/>. Compares the mode and the effective
+    /// theme before the swap so an idempotent <c>Apply</c> (for example the
+    /// settings window re-reporting the value the menu already set) does not
+    /// raise <see cref="Changed"/>, matching the OS-change path that only
+    /// re-applies when the resolution differs.
+    /// </summary>
+    private static void ApplyCore(string mode)
     {
         var normalized = SkiffSettings.NormalizeTheme(mode);
         var resolved = string.Equals(normalized, SystemMode, StringComparison.Ordinal)
             ? ResolveSystemTheme()
             : normalized;
 
+        var previousMode = Mode;
+        var previousCurrent = Current;
+
         Mode = normalized;
         Current = resolved;
 
         ReplaceThemeDictionary(resolved);
-        RaiseChanged();
+
+        if (!string.Equals(previousMode, Mode, StringComparison.Ordinal)
+            || !string.Equals(previousCurrent, Current, StringComparison.Ordinal))
+        {
+            RaiseChanged();
+        }
     }
 
     /// <summary>
@@ -182,6 +215,9 @@ public static class ThemeManager
     /// or <c>Themes/Dark.xaml</c>) and replaces it in place at the same index.
     /// The Controls and Icons dictionaries are never touched. If no theme
     /// dictionary was merged (unexpected), the resolved one is appended.
+    /// A dictionary that fails to load is logged and ignored: the current
+    /// dictionary stays in place so a menu/settings action can never crash on a
+    /// missing or corrupt theme resource.
     /// </summary>
     private static void ReplaceThemeDictionary(string resolved)
     {
@@ -193,10 +229,20 @@ public static class ThemeManager
 
         var merged = application.Resources.MergedDictionaries;
         var useDark = string.Equals(resolved, DarkMode, StringComparison.Ordinal);
-        var replacement = new ResourceDictionary
+
+        ResourceDictionary replacement;
+        try
         {
-            Source = new Uri(useDark ? DarkDictionaryUri : LightDictionaryUri, UriKind.Absolute),
-        };
+            replacement = new ResourceDictionary
+            {
+                Source = new Uri(useDark ? DarkDictionaryUri : LightDictionaryUri, UriKind.Absolute),
+            };
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"ThemeManager: failed to load the '{resolved}' theme dictionary: {ex}");
+            return;
+        }
 
         for (var i = 0; i < merged.Count; i++)
         {

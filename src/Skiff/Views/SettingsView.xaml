@@ -4,13 +4,14 @@
         Title="设置 - 轻舟 Skiff"
         Height="780" Width="780"
         WindowStartupLocation="CenterOwner"
-        Background="#FFFFFF">
+        Background="{DynamicResource WindowBg}"
+        Foreground="{DynamicResource TextPrimary}">
     <DockPanel Margin="14">
         <TextBlock DockPanel.Dock="Top"
                    Text="修改后点“保存”即写入 settings.json。白名单 / 拦截开关立即生效，生命周期阈值与看门狗预算在下一个 10 秒 tick 生效；MSE 缓冲上限与系统代理只在应用启动创建 WebView2 环境时读取，修改后需重启应用。"
                    TextWrapping="Wrap"
                    FontSize="12"
-                   Foreground="#555555" />
+                   Foreground="{DynamicResource TextSecondary}" />
 
         <StackPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
             <StackPanel Orientation="Horizontal">
@@ -34,19 +35,43 @@
                            MaxWidth="420"
                            VerticalAlignment="Center"
                            FontSize="12"
-                           Foreground="#555555"
+                           Foreground="{DynamicResource TextSecondary}"
                            TextTrimming="CharacterEllipsis"
                            ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
             </StackPanel>
             <TextBlock x:Name="ValidationStatus"
                        Margin="0,6,0,0"
                        FontSize="12"
-                       Foreground="#B00020"
+                       Foreground="{DynamicResource Danger}"
                        TextWrapping="Wrap" />
         </StackPanel>
 
         <ScrollViewer VerticalScrollBarVisibility="Auto">
             <StackPanel>
+                <TextBlock Text="外观"
+                           FontWeight="SemiBold"
+                           Margin="0,8,0,6" />
+
+                <Grid Margin="0,0,0,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="250" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="主题" VerticalAlignment="Center" />
+                    <ComboBox x:Name="ThemeCombo" Grid.Column="1" Width="150">
+                        <ComboBoxItem Content="跟随系统" Tag="system" />
+                        <ComboBoxItem Content="明亮" Tag="light" />
+                        <ComboBoxItem Content="黑暗" Tag="dark" />
+                    </ComboBox>
+                    <TextBlock Grid.Column="2"
+                               Text="跟随系统时随 Windows 应用主题自动切换；保存后立即生效。"
+                               Margin="10,0,0,0"
+                               VerticalAlignment="Center"
+                               FontSize="11"
+                               Foreground="{DynamicResource TextSecondary}" />
+                </Grid>
+
                 <TextBlock Text="标签生命周期（隐藏后经过的时间，hh:mm:ss；≥24 小时写成 d.hh:mm:ss）"
                            FontWeight="SemiBold"
                            Margin="0,8,0,6" />
@@ -60,7 +85,7 @@
                     <TextBlock Text="进入 Low（内存目标降为低）" VerticalAlignment="Center" />
                     <TextBox x:Name="LowAfterBox" Grid.Column="1" Width="150" VerticalContentAlignment="Center" />
                     <TextBlock Grid.Column="2" Text="默认 00:05:00" Margin="10,0,0,0"
-                               VerticalAlignment="Center" FontSize="11" Foreground="#888888" />
+                               VerticalAlignment="Center" FontSize="11" Foreground="{DynamicResource TextSecondary}" />
                 </Grid>
 
                 <Grid Margin="0,0,0,6">
@@ -72,7 +97,7 @@
                     <TextBlock Text="进入 Frozen（冻结渲染进程）" VerticalAlignment="Center" />
                     <TextBox x:Name="FrozenAfterBox" Grid.Column="1" Width="150" VerticalContentAlignment="Center" />
                     <TextBlock Grid.Column="2" Text="默认 00:30:00" Margin="10,0,0,0"
-                               VerticalAlignment="Center" FontSize="11" Foreground="#888888" />
+                               VerticalAlignment="Center" FontSize="11" Foreground="{DynamicResource TextSecondary}" />
                 </Grid>
 
                 <Grid Margin="0,0,0,6">
@@ -84,7 +109,7 @@
                     <TextBlock Text="进入 Discarded（释放页面）" VerticalAlignment="Center" />
                     <TextBox x:Name="DiscardAfterBox" Grid.Column="1" Width="150" VerticalContentAlignment="Center" />
                     <TextBlock Grid.Column="2" Text="默认 02:00:00" Margin="10,0,0,0"
-                               VerticalAlignment="Center" FontSize="11" Foreground="#888888" />
+                               VerticalAlignment="Center" FontSize="11" Foreground="{DynamicResource TextSecondary}" />
                 </Grid>
 
                 <Grid Margin="0,0,0,6">
@@ -96,7 +121,7 @@
                     <TextBlock Text="发声停止后的保护尾" VerticalAlignment="Center" />
                     <TextBox x:Name="AudioProtectionBox" Grid.Column="1" Width="150" VerticalContentAlignment="Center" />
                     <TextBlock Grid.Column="2" Text="默认 00:01:00" Margin="10,0,0,0"
-                               VerticalAlignment="Center" FontSize="11" Foreground="#888888" />
+                               VerticalAlignment="Center" FontSize="11" Foreground="{DynamicResource TextSecondary}" />
                 </Grid>
 
                 <TextBlock Text="内存看门狗（预算单位 MiB）"
@@ -112,7 +137,7 @@
                     <TextBlock Text="软预算（达到即预热重启）" VerticalAlignment="Center" />
                     <TextBox x:Name="SoftBox" Grid.Column="1" Width="150" VerticalContentAlignment="Center" />
                     <TextBlock Grid.Column="2" Text="默认 800" Margin="10,0,0,0"
-                               VerticalAlignment="Center" FontSize="11" Foreground="#888888" />
+                               VerticalAlignment="Center" FontSize="11" Foreground="{DynamicResource TextSecondary}" />
                 </Grid>
 
                 <Grid Margin="0,0,0,6">
@@ -124,7 +149,7 @@
                     <TextBlock Text="硬预算（必须大于软预算）" VerticalAlignment="Center" />
                     <TextBox x:Name="HardBox" Grid.Column="1" Width="150" VerticalContentAlignment="Center" />
                     <TextBlock Grid.Column="2" Text="默认 1200" Margin="10,0,0,0"
-                               VerticalAlignment="Center" FontSize="11" Foreground="#888888" />
+                               VerticalAlignment="Center" FontSize="11" Foreground="{DynamicResource TextSecondary}" />
                 </Grid>
 
                 <Grid Margin="0,0,0,6">
@@ -136,7 +161,7 @@
                     <TextBlock Text="斜率预算（窗口内净增长上限）" VerticalAlignment="Center" />
                     <TextBox x:Name="SlopeBox" Grid.Column="1" Width="150" VerticalContentAlignment="Center" />
                     <TextBlock Grid.Column="2" Text="默认 150" Margin="10,0,0,0"
-                               VerticalAlignment="Center" FontSize="11" Foreground="#888888" />
+                               VerticalAlignment="Center" FontSize="11" Foreground="{DynamicResource TextSecondary}" />
                 </Grid>
 
                 <Grid Margin="0,0,0,6">
@@ -148,7 +173,7 @@
                     <TextBlock Text="斜率窗口（hh:mm:ss）" VerticalAlignment="Center" />
                     <TextBox x:Name="SlopeWindowBox" Grid.Column="1" Width="150" VerticalContentAlignment="Center" />
                     <TextBlock Grid.Column="2" Text="默认 00:10:00" Margin="10,0,0,0"
-                               VerticalAlignment="Center" FontSize="11" Foreground="#888888" />
+                               VerticalAlignment="Center" FontSize="11" Foreground="{DynamicResource TextSecondary}" />
                 </Grid>
 
                 <Grid Margin="0,0,0,6">
@@ -160,7 +185,7 @@
                     <TextBlock Text="最小重启间隔（hh:mm:ss）" VerticalAlignment="Center" />
                     <TextBox x:Name="MinRestartBox" Grid.Column="1" Width="150" VerticalContentAlignment="Center" />
                     <TextBlock Grid.Column="2" Text="默认 00:10:00" Margin="10,0,0,0"
-                               VerticalAlignment="Center" FontSize="11" Foreground="#888888" />
+                               VerticalAlignment="Center" FontSize="11" Foreground="{DynamicResource TextSecondary}" />
                 </Grid>
 
                 <TextBlock Text="生命周期白名单（每行一个域名，匹配该域名及其子域，不参与降级）"
@@ -201,7 +226,7 @@
                     <TextBlock Text="视频缓冲（--mse-video-buffer-size-limit-mb）" VerticalAlignment="Center" />
                     <TextBox x:Name="MseVideoBox" Grid.Column="1" Width="150" VerticalContentAlignment="Center" />
                     <TextBlock Grid.Column="2" Text="官方默认 150" Margin="10,0,0,0"
-                               VerticalAlignment="Center" FontSize="11" Foreground="#888888" />
+                               VerticalAlignment="Center" FontSize="11" Foreground="{DynamicResource TextSecondary}" />
                 </Grid>
 
                 <Grid Margin="0,0,0,6">
@@ -213,13 +238,13 @@
                     <TextBlock Text="音频缓冲（--mse-audio-buffer-size-limit-mb）" VerticalAlignment="Center" />
                     <TextBox x:Name="MseAudioBox" Grid.Column="1" Width="150" VerticalContentAlignment="Center" />
                     <TextBlock Grid.Column="2" Text="官方默认 12" Margin="10,0,0,0"
-                               VerticalAlignment="Center" FontSize="11" Foreground="#888888" />
+                               VerticalAlignment="Center" FontSize="11" Foreground="{DynamicResource TextSecondary}" />
                 </Grid>
 
-                <TextBlock Text="剧场裁剪为逐标签开关：标签条上的 🎬 按钮，开启后隐藏推荐 / 侧栏 / 评论，只保留播放器，开关状态随会话保存。"
+                <TextBlock Text="剧场裁剪为逐标签开关：在标签上右键选择“剧场裁剪开/关”，开启后隐藏推荐 / 侧栏 / 评论，只保留播放器，开关状态随会话保存。"
                            TextWrapping="Wrap"
                            FontSize="12"
-                           Foreground="#555555"
+                           Foreground="{DynamicResource TextSecondary}"
                            Margin="0,14,0,0" />
             </StackPanel>
         </ScrollViewer>

@@ -117,6 +117,7 @@ public partial class MainWindow : Window, IGovernanceHost
     private bool _restarting;
     private string? _renderedActiveTabId;
     private bool _closing;
+    private bool _themeSubscribed;
     private bool _sessionSaving;
     private bool _sessionSavePending;
     private bool _windowFullscreen;
@@ -134,6 +135,15 @@ public partial class MainWindow : Window, IGovernanceHost
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
+        // The HWND exists by the time Loaded fires, so the caption can follow the
+        // start-up theme immediately; later switches come through ThemeManager.
+        WindowThemeHelper.Apply(this);
+        if (!_themeSubscribed)
+        {
+            ThemeManager.Changed += ThemeManager_Changed;
+            _themeSubscribed = true;
+        }
+
         try
         {
             // The environment is created exactly once, so the MSE buffer caps
@@ -261,6 +271,12 @@ public partial class MainWindow : Window, IGovernanceHost
         }
 
         _closing = true;
+
+        if (_themeSubscribed)
+        {
+            ThemeManager.Changed -= ThemeManager_Changed;
+            _themeSubscribed = false;
+        }
 
         // Cancel the in-flight restart and release any prewarm controller the
         // orchestrator has not adopted yet; otherwise its renderer would outlive
@@ -1415,6 +1431,20 @@ public partial class MainWindow : Window, IGovernanceHost
         ThemeDarkItem.IsChecked = string.Equals(mode, "dark", StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// Live theme switch: repaint the native caption and broadcast the new host
+    /// background to every controller (open tabs and hot-restart prewarms) so a
+    /// reload/restart never flashes white in the dark theme. Both services are
+    /// <c>null</c> before <see cref="Window_Loaded"/> builds them and after
+    /// <see cref="Window_Closing"/> tears them down.
+    /// </summary>
+    private void ThemeManager_Changed()
+    {
+        WindowThemeHelper.Apply(this);
+        _tabs?.ApplyThemeToAllControllers();
+        _hotRestart?.ApplyThemeToPrewarm();
+    }
+
     private void ExitMenuItem_Click(object sender, RoutedEventArgs e) => Close();
 
     // ---- diagnostics (M1 Task 10) ---------------------------------------
@@ -1435,7 +1465,9 @@ public partial class MainWindow : Window, IGovernanceHost
         var view = new DiagnosticsView(
             _diagnostics,
             () => _lifecycle?.RecentTransitions ?? Array.Empty<LifecycleTransition>(),
-            () => _restartHistory.ToArray())
+            () => _restartHistory.ToArray(),
+            () => _memorySummary,
+            () => _latestRestartProgress)
         {
             Owner = this,
         };
@@ -1475,6 +1507,12 @@ public partial class MainWindow : Window, IGovernanceHost
     private void OnSettingsSaved(SkiffSettings settings)
     {
         _requestBlocker?.UpdateSettings(settings);
+
+        // Saving the appearance section applies the theme immediately (same live
+        // switch as the ⋮ theme submenu). The Changed guard means an unchanged
+        // value is a no-op.
+        ThemeManager.Apply(settings.Theme);
+
         ShowShellStatus(
             "设置已保存：白名单/拦截开关立即生效，生命周期与看门狗在下一个 10s tick 生效；"
             + "MSE 缓冲上限与系统代理需重启应用。");

@@ -71,13 +71,22 @@ public partial class TaskManagerView : Window
         _refreshTimer = new DispatcherTimer { Interval = RefreshInterval };
         _refreshTimer.Tick += RefreshTimer_Tick;
         Closed += TaskManagerView_Closed;
+        ThemeManager.Changed += ThemeManager_Changed;
+        WindowThemeHelper.Apply(this);
         Refresh();
         _refreshTimer.Start();
     }
 
     private void RefreshTimer_Tick(object? sender, EventArgs e) => Refresh();
 
-    private void TaskManagerView_Closed(object? sender, EventArgs e) => _refreshTimer.Stop();
+    private void ThemeManager_Changed() => WindowThemeHelper.Apply(this);
+
+    private void TaskManagerView_Closed(object? sender, EventArgs e)
+    {
+        _refreshTimer.Stop();
+        ThemeManager.Changed -= ThemeManager_Changed;
+        Closed -= TaskManagerView_Closed;
+    }
 
     private void Refresh()
     {

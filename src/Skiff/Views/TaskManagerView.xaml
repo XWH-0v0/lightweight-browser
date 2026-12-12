@@ -4,12 +4,13 @@
         Title="任务管理器 - 轻舟 Skiff"
         Height="620" Width="960"
         WindowStartupLocation="CenterOwner"
-        Background="#FFFFFF">
+        Background="{DynamicResource WindowBg}"
+        Foreground="{DynamicResource TextPrimary}">
     <DockPanel Margin="10">
         <TextBlock x:Name="SummaryText"
                    DockPanel.Dock="Top"
                    FontSize="12"
-                   Foreground="#555555"
+                   Foreground="{DynamicResource TextSecondary}"
                    Text="等待进程采样…"
                    TextTrimming="CharacterEllipsis" />
 
@@ -38,7 +39,7 @@
                        MaxWidth="360"
                        VerticalAlignment="Center"
                        FontSize="12"
-                       Foreground="#555555"
+                       Foreground="{DynamicResource TextSecondary}"
                        TextTrimming="CharacterEllipsis"
                        ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
         </StackPanel>

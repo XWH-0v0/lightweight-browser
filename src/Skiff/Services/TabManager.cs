@@ -240,6 +240,51 @@ public sealed class TabManager : IDisposable
     public MonitorScript? GetMonitor(string tabId) => Find(tabId)?.Monitor;
 
     /// <summary>
+    /// Broadcasts the current theme's native host background to every live
+    /// controller, so a tab created/rebuilt in the dark theme never paints the
+    /// default white surface behind its page. Called by the shell when
+    /// <see cref="ThemeManager.Changed"/> fires; discarded tabs have no
+    /// controller and are skipped.
+    /// </summary>
+    public void ApplyThemeToAllControllers()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        foreach (var entry in _entries)
+        {
+            ApplyHostBackground(entry.Controller);
+        }
+    }
+
+    /// <summary>
+    /// Sets <see cref="CoreWebView2Controller.DefaultBackgroundColor"/> to
+    /// <see cref="ThemeManager.HostBackgroundColor"/> (converted from the WPF
+    /// media colour to the WebView2 drawing colour). Best effort: a controller
+    /// that closed concurrently must not fail a tab operation or a theme switch.
+    /// </summary>
+    private void ApplyHostBackground(CoreWebView2Controller? controller)
+    {
+        if (controller is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var color = ThemeManager.HostBackgroundColor;
+            controller.DefaultBackgroundColor =
+                System.Drawing.Color.FromArgb(color.A, color.R, color.G, color.B);
+        }
+        catch (Exception ex)
+        {
+            Log($"host background update failed: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
     /// Tab id → main frame id (<c>CoreWebView2.FrameId</c>) for every tab with a
     /// live controller. <see cref="ProcessAccounting"/> joins each renderer's
     /// <c>AssociatedFrameInfos</c> against this map to attribute shared-environment
@@ -410,6 +455,10 @@ public sealed class TabManager : IDisposable
                 _surface.BrowserHostHwnd,
                 BlankUrl,
                 core => EnsureRequestBlocker(core, entry.Record.TabId));
+            // The theme's native host background exists before the first paint;
+            // setting it after the initial about:blank navigation is still early
+            // enough because no page content has rendered yet.
+            ApplyHostBackground(controller);
             if (entry.Closed || _disposed)
             {
                 CloseController(controller);
@@ -660,6 +709,9 @@ public sealed class TabManager : IDisposable
                         entry.PendingScrollY = 0;
                     }
                 });
+            // Same host background as a rebuilt tab: no white flash behind the
+            // first navigation in the dark theme.
+            ApplyHostBackground(controller);
             if (entry.Closed || _disposed)
             {
                 CloseController(controller);
