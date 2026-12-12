@@ -124,9 +124,11 @@ public sealed class TabManager : IDisposable
     /// <summary>
     /// Creates a tab with both persisted flags. The theater crop is applied once
     /// the controller exists (immediately and again after every navigation), so
-    /// a restored cropped tab comes back cropped.
+    /// a restored cropped tab comes back cropped. <paramref name="scrollY"/> is
+    /// the persisted vertical offset restored once the first navigation
+    /// completes; existing callers keep the default of 0 (no restore).
     /// </summary>
-    public TabRecord CreateTab(string url, bool isPinned, bool theaterCropped)
+    public TabRecord CreateTab(string url, bool isPinned, bool theaterCropped, int scrollY = 0)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(url);
         ThrowIfDisposed();
@@ -134,6 +136,7 @@ public sealed class TabManager : IDisposable
         var entry = new TabEntry(new TabRecord(Guid.NewGuid().ToString("N"), url, isPinned, theaterCropped))
         {
             Title = url,
+            PendingScrollY = Math.Max(0, scrollY),
         };
         _entries.Add(entry);
         if (_activeTabId is null)
@@ -640,7 +643,19 @@ public sealed class TabManager : IDisposable
             controller = await WebView2Host.CreateControllerAsync(
                 _surface.BrowserHostHwnd,
                 entry.Record.Url,
-                core => EnsureRequestBlocker(core, entry.Record.TabId));
+                core =>
+                {
+                    EnsureRequestBlocker(core, entry.Record.TabId);
+                    // The restore hook must be installed before core.Navigate(url)
+                    // so the first navigation's events are observed. A pending
+                    // offset is consumed once; later navigations keep their own
+                    // scroll position.
+                    if (entry.PendingScrollY > 0)
+                    {
+                        ScheduleScrollRestore(core, entry.PendingScrollY);
+                        entry.PendingScrollY = 0;
+                    }
+                });
             if (entry.Closed || _disposed)
             {
                 CloseController(controller);
@@ -975,6 +990,12 @@ public sealed class TabManager : IDisposable
 
         /// <summary>True while the controller was released by <see cref="DiscardTab"/>.</summary>
         public bool Discarded { get; set; }
+
+        /// <summary>
+        /// Persisted vertical offset to restore after the first navigation.
+        /// Consumed once by <see cref="InitializeTabAsync"/>; 0 means no restore.
+        /// </summary>
+        public int PendingScrollY;
 
         public bool Closed { get; set; }
     }

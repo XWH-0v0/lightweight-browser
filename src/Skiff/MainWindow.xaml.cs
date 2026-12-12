@@ -826,7 +826,11 @@ public partial class MainWindow : Window, IGovernanceHost
 
                     try
                     {
-                        tabs.CreateTab(tab.Url, tab.IsPinned, tab.TheaterCropped);
+                        tabs.CreateTab(
+                            tab.Url,
+                            tab.IsPinned,
+                            tab.TheaterCropped,
+                            ScrollOffsetCache.Clamp(tab.ScrollY));
                         restored++;
                     }
                     catch (ArgumentException)

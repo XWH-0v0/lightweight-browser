@@ -84,6 +84,13 @@ public sealed class HotRestartService : IRestartServices, IDisposable
     private static readonly TimeSpan ColdReadyTimeout = TimeSpan.FromSeconds(15);
 
     /// <summary>
+    /// Upper bound for capturing the live scroll offset before a cold restart.
+    /// A failure or timeout restores scroll to 0 (the previous behaviour) rather
+    /// than delaying the restart.
+    /// </summary>
+    private static readonly TimeSpan ColdScrollCaptureTimeout = TimeSpan.FromSeconds(2);
+
+    /// <summary>
     /// Runs in the prewarmed document from creation: mute the main video and try
     /// to start it (muted autoplay is allowed), so the prewarm window is silent
     /// and has a chance to buffer. <see cref="BuildRestoreScript"/> clears the
@@ -585,13 +592,22 @@ public sealed class HotRestartService : IRestartServices, IDisposable
                     disposeOld: pair.Value.Swapped);
             }
 
+            // Capture the live offset before the controller is discarded. A
+            // failed/timed-out capture restores scroll to 0 instead of blocking
+            // the cold restart.
+            var scrollY = 0;
+            if (_tabs.GetCore(tabId) is { } core)
+            {
+                scrollY = await ScrollCapture.CaptureAsync(core, ColdScrollCaptureTimeout) ?? 0;
+            }
+
             if (_tabs.GetController(tabId) is not null
                 && !_tabs.DiscardTab(tabId, allowActive: true))
             {
                 throw new InvalidOperationException($"Tab '{tabId}' could not release its controller.");
             }
 
-            if (!await _tabs.RebuildTabAsync(tabId, scrollY: 0))
+            if (!await _tabs.RebuildTabAsync(tabId, scrollY))
             {
                 throw new InvalidOperationException($"Tab '{tabId}' could not be rebuilt.");
             }
