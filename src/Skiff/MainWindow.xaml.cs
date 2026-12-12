@@ -416,17 +416,75 @@ public partial class MainWindow : Window, IGovernanceHost
             _contentRestoreBounds = WindowState == WindowState.Normal
                 ? new Rect(Left, Top, Width, Height)
                 : RestoreBounds;
+            _contentFullscreen = true;
+            _contentFullscreenTabId = tabId;
 
-            if (WindowState != WindowState.Normal)
+            // Apply the chrome/window adaptation after the runtime's fullscreen
+            // transition settles: resizing/re-styling the host window inside (or
+            // immediately after) the ContainsFullScreenElementChanged callback
+            // races the transition and the grant aborts (seen from maximized).
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
+            timer.Tick += (_, _) =>
             {
-                WindowState = WindowState.Normal;
+                timer.Stop();
+                ApplyContentFullscreenGeometry();
+            };
+            timer.Start();
+
+            // Safety net: from a maximized host the runtime can abort the grant
+            // (WPF's async maximize layout overrides the parent resize mid
+            // transition). If the document is not fullscreen shortly after
+            // enter, restore the window instead of leaving chrome hidden.
+            var guard = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            guard.Tick += (_, _) =>
+            {
+                guard.Stop();
+                if (!_contentFullscreen || _closing)
+                {
+                    return;
+                }
+
+                var core = _contentFullscreenTabId is { } gTab ? _tabs?.GetCore(gTab) : null;
+                if (core is null || !core.ContainsFullScreenElement)
+                {
+                    ExitContentFullscreen();
+                    ShowShellStatus("全屏进入被运行时中止，已还原窗口状态；请在非最大化窗口重试。");
+                }
+            };
+            guard.Start();
+            Debug.WriteLine($"[shell] content fullscreen enter (tab {tabId})");
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[shell] content fullscreen enter failed: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private void ApplyContentFullscreenGeometry()
+    {
+        if (!_contentFullscreen || _closing)
+        {
+            return;
+        }
+
+        try
+        {
+            TabStripChrome.Visibility = Visibility.Collapsed;
+            ToolbarChrome.Visibility = Visibility.Collapsed;
+            BookmarkChrome.Visibility = Visibility.Collapsed;
+
+            if (_contentRestoreState != WindowState.Normal)
+            {
+                // From a maximized window, re-styling/resizing the host races the
+                // runtime's fullscreen transition and aborts the grant. Keep the
+                // maximized geometry: the video fills the work area (taskbar
+                // stays visible) — documented limitation, grant survives.
+                Debug.WriteLine("[shell] content fullscreen: maximized host, chrome-only adaptation");
+                return;
             }
 
             WindowStyle = WindowStyle.None;
             ResizeMode = ResizeMode.NoResize;
-            TabStripChrome.Visibility = Visibility.Collapsed;
-            ToolbarChrome.Visibility = Visibility.Collapsed;
-            BookmarkChrome.Visibility = Visibility.Collapsed;
 
             // Cover the monitor including the taskbar: physical rect -> DIPs.
             var hwnd = new WindowInteropHelper(this).Handle;
@@ -444,14 +502,10 @@ public partial class MainWindow : Window, IGovernanceHost
             {
                 WindowState = WindowState.Maximized;
             }
-
-            _contentFullscreen = true;
-            _contentFullscreenTabId = tabId;
-            Debug.WriteLine($"[shell] content fullscreen enter (tab {tabId})");
         }
         catch (Exception ex)
         {
-            Debug.WriteLine($"[shell] content fullscreen enter failed: {ex.GetType().Name}: {ex.Message}");
+            Debug.WriteLine($"[shell] content fullscreen geometry failed: {ex.GetType().Name}: {ex.Message}");
         }
     }
 
@@ -462,6 +516,15 @@ public partial class MainWindow : Window, IGovernanceHost
             TabStripChrome.Visibility = Visibility.Visible;
             ToolbarChrome.Visibility = Visibility.Visible;
             BookmarkChrome.Visibility = Visibility.Visible;
+
+            if (_contentRestoreState != WindowState.Normal)
+            {
+                // Maximized-host branch never touched window geometry/style.
+                _contentFullscreen = false;
+                _contentFullscreenTabId = null;
+                Debug.WriteLine("[shell] content fullscreen exit (maximized host)");
+                return;
+            }
 
             WindowState = WindowState.Normal;
             WindowStyle = _contentRestoreStyle;
