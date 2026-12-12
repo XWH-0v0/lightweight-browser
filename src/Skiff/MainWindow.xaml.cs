@@ -6,6 +6,8 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -39,6 +41,12 @@ public partial class MainWindow : Window, IGovernanceHost
 
     /// <summary>How many completed restart outcomes stay on the persistent line.</summary>
     private const int RestartHistoryLimit = 3;
+
+    /// <summary>How long a normal user-facing bubble (bottom strip) stays visible.</summary>
+    private static readonly TimeSpan BubbleNormalDuration = TimeSpan.FromSeconds(4);
+
+    /// <summary>How long an error/restart-outcome bubble stays visible (spec: 错误 8s).</summary>
+    private static readonly TimeSpan BubbleErrorDuration = TimeSpan.FromSeconds(8);
 
     /// <summary>Reason token used for a user-triggered restart.</summary>
     private const string RestartReasonManual = "manual";
@@ -77,12 +85,27 @@ public partial class MainWindow : Window, IGovernanceHost
     private readonly List<Bookmark> _bookmarks = [];
     private readonly ScrollOffsetCache _scrollCache = new();
 
+    /// <summary>
+    /// Latest memory HUD summary (what the retired bottom status bar showed). The
+    /// diagnostics window consumes it through a provider (Task 4); a failed sample
+    /// only updates this string — the bottom bubble is for user-facing messages.
+    /// </summary>
+    private string _memorySummary = "内存采样：等待初始化…";
+
+    /// <summary>
+    /// Latest technical hot-restart progress line fed by
+    /// <see cref="HotRestartService"/> (prewarm/navigate/wait-ready detail). It is
+    /// surfaced by the diagnostics window only, never by the bubble.
+    /// </summary>
+    private string _latestRestartProgress = "";
+
     private CoreWebView2Environment? _environment;
     private IProcessAccounting? _processAccounting;
     private RequestBlocker? _requestBlocker;
     private IReadOnlyList<ProcessSample> _lastSamples = Array.Empty<ProcessSample>();
     private DispatcherTimer? _memoryTimer;
     private DispatcherTimer? _sessionSaveTimer;
+    private DispatcherTimer? _bubbleTimer;
     private bool _samplingMemory;
     private TabManager? _tabs;
     private LifecycleEngine? _lifecycle;
@@ -176,6 +199,7 @@ public partial class MainWindow : Window, IGovernanceHost
             // every member it reads through IGovernanceHost is live.
             _governance = new GovernanceController(this);
             HotRestartButton.IsEnabled = true;
+            UpdateThemeMenuChecks();
             StartMemorySampling();
         }
         catch (Exception ex)
@@ -327,16 +351,19 @@ public partial class MainWindow : Window, IGovernanceHost
             }
 
             var state = _lifecycle?.GetState(tab.TabId) ?? TabLifecycleState.Active;
-            var (bytes, shared) = ResolveTabAttribution(tab.TabId, _lastSamples);
+
+            // The pin marker is an icon binding now (Title no longer carries 📌);
+            // memory digits and the lifecycle label live in the tooltip.
             _tabItems.Add(new TabItemViewModel(
                 tab.TabId,
                 title,
                 tab.IsPinned,
                 tab.TabId == activeId,
-                TabBadge.Format(bytes, shared),
-                CreateStateBrush(state),
+                tab.IsTheaterCropped,
+                state,
                 TabBadge.StateLabel(state),
-                tab.IsTheaterCropped));
+                ResolveMemoryTooltip(tab.TabId),
+                ResolveIsAudible(tab.TabId)));
         }
 
         _renderedActiveTabId = activeId;
@@ -345,19 +372,23 @@ public partial class MainWindow : Window, IGovernanceHost
         if (active is null)
         {
             Title = "轻舟 Skiff";
-            return;
         }
-
-        var activeTitle = _tabs.GetTitle(active.TabId);
-        Title = string.IsNullOrWhiteSpace(activeTitle)
-            ? "轻舟 Skiff"
-            : $"{activeTitle} - 轻舟 Skiff";
-
-        // Do not clobber what the user is typing; activation always refreshes.
-        if (activeChanged || !AddressBar.IsKeyboardFocusWithin)
+        else
         {
-            AddressBar.Text = active.Url;
+            var activeTitle = _tabs.GetTitle(active.TabId);
+            Title = string.IsNullOrWhiteSpace(activeTitle)
+                ? "轻舟 Skiff"
+                : $"{activeTitle} - 轻舟 Skiff";
+
+            // Do not clobber what the user is typing; activation always refreshes.
+            if (activeChanged || !AddressBar.IsKeyboardFocusWithin)
+            {
+                AddressBar.Text = active.Url;
+            }
         }
+
+        UpdateNavButtons();
+        UpdateStar();
     }
 
     private void TabItem_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
@@ -387,31 +418,22 @@ public partial class MainWindow : Window, IGovernanceHost
         CloseTab(tabId);
     }
 
-    private void CloseTab(string tabId)
-    {
-        var tabs = _tabs;
-        if (tabs is null)
-        {
-            return;
-        }
-
-        tabs.CloseTab(tabId);
-        if (tabs.Count == 0)
-        {
-            // Browsers close the window with their last tab; the session is saved
-            // empty (next launch falls back to the startup page).
-            Close();
-        }
-    }
-
     /// <summary>
-    /// R18: toggles the tab's pinned flag. The manager fires TabsChanged, which
-    /// rebuilds this strip (pin marker/visual state) and schedules the session
-    /// save; the lifecycle policy then keeps the pinned tab out of demotion.
+    /// Tab-id carried by the <c>Border</c> a tab <see cref="ContextMenu"/> was opened
+    /// on: every entry of that menu is a top-level MenuItem, so its logical parent is
+    /// the ContextMenu and the menu remembers its placement target (the tab Border
+    /// whose <see cref="FrameworkElement.Tag"/> holds the id). The same seam the
+    /// removed 🎬/📌 buttons used, so <c>SetPinned</c>/<c>SetTheaterCrop</c>/
+    /// <c>CloseTab</c> stay the only tab mutations.
     /// </summary>
-    private void PinButton_Click(object sender, RoutedEventArgs e)
+    private static string? TabIdFromMenuItem(object sender) =>
+        sender is MenuItem { Parent: ContextMenu { PlacementTarget: FrameworkElement { Tag: string tabId } } }
+            ? tabId
+            : null;
+
+    private void TabPinMenuItem_Click(object sender, RoutedEventArgs e)
     {
-        if (_tabs is null || sender is not FrameworkElement { Tag: string tabId })
+        if (_tabs is null || TabIdFromMenuItem(sender) is not { } tabId)
         {
             return;
         }
@@ -424,17 +446,15 @@ public partial class MainWindow : Window, IGovernanceHost
         }
     }
 
-    private void NewTabButton_Click(object sender, RoutedEventArgs e) => NewTab();
-
     /// <summary>
     /// Per-tab theatrical crop toggle (剧场裁剪): hides recommendations, the
     /// sidebar and comments through injected CSS while keeping the player. The
     /// flag lives on the tab record, so the debounced session save persists it
     /// and a restored/discarded-then-rebuilt tab comes back cropped.
     /// </summary>
-    private void TheaterButton_Click(object sender, RoutedEventArgs e)
+    private void TabTheaterMenuItem_Click(object sender, RoutedEventArgs e)
     {
-        if (_tabs is null || sender is not FrameworkElement { Tag: string tabId })
+        if (_tabs is null || TabIdFromMenuItem(sender) is not { } tabId)
         {
             return;
         }
@@ -454,6 +474,42 @@ public partial class MainWindow : Window, IGovernanceHost
                 : "已关闭剧场裁剪。");
         }
     }
+
+    private void TabCloseMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (TabIdFromMenuItem(sender) is not { } tabId)
+        {
+            return;
+        }
+
+        if (_restarting)
+        {
+            // Same guard as the Ctrl+W seam: no tab teardown while the swap runs.
+            ShowShellStatus("热重启进行中，暂时不能关闭标签。");
+            return;
+        }
+
+        CloseTab(tabId);
+    }
+
+    private void CloseTab(string tabId)
+    {
+        var tabs = _tabs;
+        if (tabs is null)
+        {
+            return;
+        }
+
+        tabs.CloseTab(tabId);
+        if (tabs.Count == 0)
+        {
+            // Browsers close the window with their last tab; the session is saved
+            // empty (next launch falls back to the startup page).
+            Close();
+        }
+    }
+
+    private void NewTabButton_Click(object sender, RoutedEventArgs e) => NewTab();
 
     private void NewTab()
     {
@@ -477,7 +533,57 @@ public partial class MainWindow : Window, IGovernanceHost
 
     // ---- address bar / navigation --------------------------------------
 
-    private void NavigateButton_Click(object sender, RoutedEventArgs e) => Navigate(AddressBar.Text);
+    private void BackButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (ActiveCore is { CanGoBack: true } core)
+        {
+            core.GoBack();
+        }
+    }
+
+    private void ForwardButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (ActiveCore is { CanGoForward: true } core)
+        {
+            core.GoForward();
+        }
+    }
+
+    private void ReloadButton_Click(object sender, RoutedEventArgs e) => ActiveCore?.Reload();
+
+    /// <summary>
+    /// Enables the toolbar navigation buttons from the active controller. Called at
+    /// the end of every tab-strip rebuild (TabsChanged already fires on navigation
+    /// and source changes), so the states track the page without extra events.
+    /// </summary>
+    private void UpdateNavButtons()
+    {
+        var core = ActiveCore;
+        BackButton.IsEnabled = core?.CanGoBack == true;
+        ForwardButton.IsEnabled = core?.CanGoForward == true;
+        ReloadButton.IsEnabled = core is not null;
+    }
+
+    /// <summary>
+    /// Switches the toolbar star between the outlined and the filled icon: the
+    /// active tab's current URL already lives in the bookmark store
+    /// (case-insensitive, the same comparison AddBookmark uses to update instead of
+    /// duplicating).
+    /// </summary>
+    private void UpdateStar()
+    {
+        var tabs = _tabs;
+        var url = tabs?.ActiveTab is { } active
+            ? tabs.GetCore(active.TabId)?.Source ?? active.Url
+            : null;
+        var starred = !string.IsNullOrWhiteSpace(url)
+            && _bookmarks.Exists(bookmark => string.Equals(bookmark.Url, url, StringComparison.OrdinalIgnoreCase));
+
+        if (FindResource(starred ? "IconStarFilled" : "IconStar") is Geometry geometry)
+        {
+            BookmarkStarIcon.Data = geometry;
+        }
+    }
 
     private void AddressBar_KeyDown(object sender, KeyEventArgs e)
     {
@@ -721,7 +827,7 @@ public partial class MainWindow : Window, IGovernanceHost
         }
         catch (Exception ex)
         {
-            ShowShellStatus($"书签读取失败：{ex.Message}");
+            ShowShellError($"书签读取失败：{ex.Message}");
             Debug.WriteLine($"[bookmarks] load failed: {ex}");
         }
 
@@ -766,6 +872,7 @@ public partial class MainWindow : Window, IGovernanceHost
 
         RefreshBookmarkBar();
         SaveBookmarks();
+        UpdateStar();
         ShowShellStatus(existing >= 0 ? "已更新书签。" : "已添加书签。");
     }
 
@@ -795,7 +902,7 @@ public partial class MainWindow : Window, IGovernanceHost
         catch (Exception ex)
         {
             // A failed bookmark write must not take the shell down.
-            ShowShellStatus($"书签保存失败：{ex.Message}");
+            ShowShellError($"书签保存失败：{ex.Message}");
             Debug.WriteLine($"[bookmarks] save failed: {ex}");
         }
     }
@@ -848,7 +955,7 @@ public partial class MainWindow : Window, IGovernanceHost
         }
         catch (Exception ex)
         {
-            ShowShellStatus($"会话恢复失败：{ex.Message}");
+            ShowShellError($"会话恢复失败：{ex.Message}");
             Debug.WriteLine($"[session] restore failed: {ex}");
         }
 
@@ -964,7 +1071,7 @@ public partial class MainWindow : Window, IGovernanceHost
         {
             // SessionStore.Save/this write throws on IO errors; surface it instead
             // of crashing and keep browsing.
-            ShowShellStatus($"会话保存失败：{ex.Message}");
+            ShowShellError($"会话保存失败：{ex.Message}");
             Debug.WriteLine($"[session] save failed: {ex}");
         }
     }
@@ -1069,6 +1176,11 @@ public partial class MainWindow : Window, IGovernanceHost
 
         _restarting = true;
         HotRestartButton.IsEnabled = false;
+
+        // Sticky user summary: the bubble stays up (no auto-hide timer) until the
+        // outcome lands. Technical progress lines go to the diagnostics sink only.
+        ShowBubble("热重启进行中…", BubbleNormalDuration, sticky: true);
+
         var stopwatch = Stopwatch.StartNew();
         RestartOutcome outcome;
         try
@@ -1097,9 +1209,11 @@ public partial class MainWindow : Window, IGovernanceHost
         }
 
         var summary = $"{RestartOutcomeLabel(outcome)}（{reason}，{elapsed.TotalSeconds:F1}s）";
-        RestartStatus.Text = summary;
         AppendRestartHistory(summary);
-        ShowShellStatus($"热重启：{summary}");
+
+        // Outcome replaces the sticky progress bubble; a restart error/summary stays
+        // on screen twice as long as a routine message.
+        ShowBubble($"热重启：{summary}", BubbleErrorDuration);
         return outcome;
     }
 
@@ -1170,16 +1284,22 @@ public partial class MainWindow : Window, IGovernanceHost
     private (long Bytes, bool Shared) ResolveTabAttribution(string tabId, IReadOnlyList<ProcessSample> samples) =>
         _governance?.TabAttribution(tabId, samples) ?? (0, false);
 
+    /// <summary>
+    /// Sink for the <see cref="HotRestartService"/> technical progress lines
+    /// (prewarm navigate, wait-ready, swap steps). Those are diagnostics material,
+    /// not user summaries: they update the live restart-progress string the
+    /// diagnostics window reads and go to the debug output — never to the bubble.
+    /// </summary>
     private void ShowRestartStatus(string line)
     {
-        RestartStatus.Text = line;
+        _latestRestartProgress = line;
         Debug.WriteLine(line);
     }
 
     /// <summary>
     /// Restart outcomes need a surface that survives the progress line and the 10s
-    /// memory HUD update; keep the last few completed restart results visible so the
-    /// real-machine validation can read them after the fact.
+    /// memory HUD update; the bounded list is rendered by the diagnostics window so
+    /// the real-machine validation can still read the last results after the fact.
     /// </summary>
     private void AppendRestartHistory(string outcome)
     {
@@ -1189,19 +1309,113 @@ public partial class MainWindow : Window, IGovernanceHost
             _restartHistory.RemoveAt(0);
         }
 
-        RestartHistory.Text = string.Join(Environment.NewLine, _restartHistory);
         Debug.WriteLine($"[restart][history] {outcome}");
+    }
+
+    /// <summary>
+    /// User-facing shell message: the bottom bubble only carries summaries
+    /// ("已添加书签", "已恢复 N 个标签", restart progress/outcome). The bubble hides
+    /// itself after <paramref name="duration"/> unless <paramref name="sticky"/> is
+    /// set or a hot restart is in flight (its progress must not vanish).
+    /// </summary>
+    private void ShowBubble(string text, TimeSpan duration, bool sticky = false)
+    {
+        BubbleText.Text = text;
+        BubbleBorder.Visibility = Visibility.Visible;
+
+        if (_bubbleTimer is null)
+        {
+            _bubbleTimer = new DispatcherTimer();
+            _bubbleTimer.Tick += BubbleTimer_Tick;
+        }
+
+        _bubbleTimer.Stop();
+        if (sticky || _restarting)
+        {
+            return;
+        }
+
+        _bubbleTimer.Interval = duration;
+        _bubbleTimer.Start();
+    }
+
+    private void BubbleTimer_Tick(object? sender, EventArgs e)
+    {
+        _bubbleTimer?.Stop();
+        BubbleBorder.Visibility = Visibility.Collapsed;
     }
 
     private void ShowShellStatus(string message)
     {
-        ShellStatus.Text = $"[{DateTime.Now:HH:mm:ss}] {message}";
         Debug.WriteLine($"[shell] {message}");
+        ShowBubble(message, BubbleNormalDuration);
+    }
+
+    /// <summary>
+    /// Failure summary: the same bubble with the longer error dwell (8s) so a write
+    /// failure does not flash by. Periodic sampling failures never reach the bubble
+    /// (they only update <see cref="_memorySummary"/>).
+    /// </summary>
+    private void ShowShellError(string message)
+    {
+        Debug.WriteLine($"[shell] {message}");
+        ShowBubble(message, BubbleErrorDuration);
     }
 
     private void OnTabManagerLog(string message) => Debug.WriteLine(message);
 
     private void OnLifecycleLog(string message) => Debug.WriteLine(message);
+
+    // ---- chrome menu (⋮) ------------------------------------------------
+
+    /// <summary>
+    /// Left click opens the ⋮ menu under the button (right click reaches the same
+    /// ContextMenu through ContextMenuService). The seam names inside it
+    /// (HotRestartButton / DiagnosticsButton / SettingsButton) are unchanged, so the
+    /// drill and every handler keep working with a MenuItem instead of a Button.
+    /// </summary>
+    private void MenuButton_Click(object sender, RoutedEventArgs e)
+    {
+        MainMenu.PlacementTarget = MenuButton;
+        MainMenu.Placement = PlacementMode.Bottom;
+        MainMenu.IsOpen = true;
+    }
+
+    private void NewTabMenuItem_Click(object sender, RoutedEventArgs e) => NewTab();
+
+    private void TaskManagerMenuItem_Click(object sender, RoutedEventArgs e) => OpenTaskManager();
+
+    /// <summary>
+    /// Re-reads the theme check marks every time the menu opens, so a theme changed
+    /// from another writer (the settings window) cannot leave a stale tick behind —
+    /// including the right-click open path, which does not run the button handler.
+    /// </summary>
+    private void MainMenu_Opened(object sender, RoutedEventArgs e) => UpdateThemeMenuChecks();
+
+    /// <summary>
+    /// Theme submenu: applies and persists the chosen mode immediately (the write
+    /// touches only the theme field, so an unrelated invalid settings value cannot
+    /// block a theme switch), then re-reads the check marks from
+    /// <see cref="ThemeManager.Mode"/> so exactly one entry stays checked.
+    /// </summary>
+    private void ThemeMenuItem_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is MenuItem { Tag: string mode })
+        {
+            ThemeManager.SetAndPersist(mode);
+            UpdateThemeMenuChecks();
+        }
+    }
+
+    private void UpdateThemeMenuChecks()
+    {
+        var mode = ThemeManager.Mode;
+        ThemeSystemItem.IsChecked = string.Equals(mode, "system", StringComparison.Ordinal);
+        ThemeLightItem.IsChecked = string.Equals(mode, "light", StringComparison.Ordinal);
+        ThemeDarkItem.IsChecked = string.Equals(mode, "dark", StringComparison.Ordinal);
+    }
+
+    private void ExitMenuItem_Click(object sender, RoutedEventArgs e) => Close();
 
     // ---- diagnostics (M1 Task 10) ---------------------------------------
 
@@ -1348,9 +1562,10 @@ public partial class MainWindow : Window, IGovernanceHost
     }
 
     /// <summary>
-    /// Rewrites the in-place badge fields of the existing tab rows: memory text
-    /// (shared marker) and lifecycle dot colour/label. Runs on every 10s tick and
-    /// on each applied lifecycle transition.
+    /// Rewrites the in-place tab-row state of the existing rows on every 10s tick and
+    /// on each applied lifecycle transition: the speaker icon (audibility), the
+    /// lifecycle state that drives the sleeping-title dim, and the tooltip label plus
+    /// memory digits. The old memory badge and state dot are gone from the tab.
     /// </summary>
     private void RefreshTabBadges()
     {
@@ -1362,31 +1577,39 @@ public partial class MainWindow : Window, IGovernanceHost
         foreach (var item in _tabItems)
         {
             var state = _lifecycle?.GetState(item.TabId) ?? TabLifecycleState.Active;
-            var (bytes, shared) = ResolveTabAttribution(item.TabId, _lastSamples);
-            item.MemoryText = TabBadge.Format(bytes, shared);
-            item.StateBrush = CreateStateBrush(state);
+            item.IsAudible = ResolveIsAudible(item.TabId);
+            item.LifecycleState = state;
             item.StateLabel = TabBadge.StateLabel(state);
+            item.MemoryTooltip = ResolveMemoryTooltip(item.TabId);
         }
     }
 
     /// <summary>
-    /// One frozen brush per lifecycle state, built once on the UI thread: a state
-    /// dot must not allocate a new <see cref="BrushConverter"/> conversion on each
-    /// 10s HUD refresh. UI thread only: callers must be thread-affine to the shell.
+    /// Audibility of one tab, exactly the expression <see cref="LifecycleEngine"/>
+    /// uses: the controller's own audio flag (unreliable while hidden) combined with
+    /// the page probe's player snapshot and its media-agnostic audibility signal.
     /// </summary>
-    private static readonly Dictionary<TabLifecycleState, Brush> StateBrushCache = new();
-
-    private static Brush CreateStateBrush(TabLifecycleState state)
+    private bool ResolveIsAudible(string tabId)
     {
-        if (StateBrushCache.TryGetValue(state, out var cached))
-        {
-            return cached;
-        }
+        var tabs = _tabs;
+        var core = tabs?.GetCore(tabId);
+        var monitor = tabs?.GetMonitor(tabId);
+        return Audibility.IsAudible(
+            core?.IsDocumentPlayingAudio ?? false,
+            monitor?.LatestState,
+            monitor?.IsMediaAudible ?? false);
+    }
 
-        var brush = (Brush)new BrushConverter().ConvertFromInvariantString(TabBadge.StateColor(state))!;
-        brush.Freeze();
-        StateBrushCache[state] = brush;
-        return brush;
+    /// <summary>
+    /// Per-tab memory tooltip: the same attribution the task manager and the CSV
+    /// export use, with the shared-count marker explained. The digits moved from the
+    /// tab badge into this tooltip (信息按需).
+    /// </summary>
+    private string ResolveMemoryTooltip(string tabId)
+    {
+        var (bytes, shared) = ResolveTabAttribution(tabId, _lastSamples);
+        return $"本标签私有内存：{TabBadge.Format(bytes, shared)}"
+            + $"（{TabBadge.SharedMarker} 表示共享进程按各标签全量计入）";
     }
 
     // ---- memory HUD (per-tab frame attribution) -------------------------
@@ -1497,13 +1720,16 @@ public partial class MainWindow : Window, IGovernanceHost
             var summary =
                 $"内存 活跃标签：{FormatMegabytes(tabBytes)}（renderer {rendererCount} 个 / {FormatMegabytes(rendererBytes)}，"
                 + $"GPU {FormatMegabytes(gpuBytes)}，utility {FormatMegabytes(utilityBytes)}，browser {FormatMegabytes(browserBytes)}）";
-            MemoryStatus.Text = summary;
+            _memorySummary = summary;
             Debug.WriteLine($"[mem {DateTime.Now:HH:mm:ss}] {summary}");
             return samples;
         }
         catch (Exception ex)
         {
-            MemoryStatus.Text = $"内存采样失败：{ex.Message}";
+            // A periodic sampling failure is diagnostics material only: it updates
+            // the summary line (read by the diagnostics window) and must not make a
+            // bubble flash every 10 seconds.
+            _memorySummary = $"内存采样失败：{ex.Message}";
             Debug.WriteLine($"[mem {DateTime.Now:HH:mm:ss}] sampling failed: {ex}");
             return Array.Empty<ProcessSample>();
         }
@@ -1556,33 +1782,42 @@ public partial class MainWindow : Window, IGovernanceHost
         (bytes / (1024.0 * 1024.0)).ToString("F1", CultureInfo.InvariantCulture) + " MB";
 }
 
-/// <summary>Tab-strip row. Rebuilt from <see cref="TabManager.Tabs"/> on every change.</summary>
+/// <summary>
+/// Tab-strip row. Rebuilt from <see cref="TabManager.Tabs"/> on every change; the
+/// coarse per-tick facts (audibility, lifecycle state, tooltip text) are updated in
+/// place through <see cref="INotifyPropertyChanged"/> by
+/// <c>MainWindow.RefreshTabBadges</c>. The tab no longer shows a memory number or a
+/// state dot — both moved into the tooltip and the sleeping-title dim.
+/// </summary>
 public sealed class TabItemViewModel : INotifyPropertyChanged
 {
-    private string _memoryText;
-    private Brush _stateBrush;
+    private bool _isAudible;
+    private TabLifecycleState _lifecycleState;
     private string _stateLabel;
+    private string _memoryTooltip;
 
     public TabItemViewModel(
         string tabId,
         string title,
         bool isPinned,
         bool isActive,
-        string memoryText,
-        Brush stateBrush,
+        bool isTheaterCropped,
+        TabLifecycleState lifecycleState,
         string stateLabel,
-        bool isTheaterCropped = false)
+        string memoryTooltip,
+        bool isAudible = false)
     {
         TabId = tabId;
-        // The title carries the pin marker so pinned tabs stay recognisable even
-        // at a glance (R18 visual indicator).
-        Title = isPinned ? "📌 " + title : title;
+
+        // Pinned tabs are marked by the pin icon binding, not by a title prefix.
+        Title = title;
         IsPinned = isPinned;
         IsActive = isActive;
         IsTheaterCropped = isTheaterCropped;
-        _memoryText = memoryText;
-        _stateBrush = stateBrush;
+        _lifecycleState = lifecycleState;
         _stateLabel = stateLabel;
+        _memoryTooltip = memoryTooltip;
+        _isAudible = isAudible;
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -1598,37 +1833,70 @@ public sealed class TabItemViewModel : INotifyPropertyChanged
     /// <summary>Whether the tab's theatrical crop (剧场裁剪) is enabled.</summary>
     public bool IsTheaterCropped { get; }
 
-    /// <summary>Per-tab MB text updated in place every 10s (with the shared marker).</summary>
-    public string MemoryText
+    /// <summary>Whether the tab is currently producing audio (speaker icon).</summary>
+    public bool IsAudible
     {
-        get => _memoryText;
-        set => Set(ref _memoryText, value);
+        get => _isAudible;
+        set => Set(ref _isAudible, value);
     }
 
-    /// <summary>Lifecycle state dot colour.</summary>
-    public Brush StateBrush
+    /// <summary>
+    /// Lifecycle state, used by the title-dim trigger for a sleeping
+    /// (Low/Frozen/Discarded) tab.
+    /// </summary>
+    public TabLifecycleState LifecycleState
     {
-        get => _stateBrush;
-        set => Set(ref _stateBrush, value);
+        get => _lifecycleState;
+        set => Set(ref _lifecycleState, value);
     }
 
-    /// <summary>Lifecycle state label shown as the dot's tooltip.</summary>
+    /// <summary>User-facing lifecycle label shown in the tab tooltip.</summary>
     public string StateLabel
     {
         get => _stateLabel;
-        set => Set(ref _stateLabel, value);
+        set
+        {
+            if (Set(ref _stateLabel, value))
+            {
+                Notify(nameof(TooltipText));
+            }
+        }
     }
 
-    private void Set<T>(ref T field, T value, [System.Runtime.CompilerServices.CallerMemberName] string? propertyName = null)
+    /// <summary>Per-tab memory digits (shared marker explained) for the tab tooltip.</summary>
+    public string MemoryTooltip
+    {
+        get => _memoryTooltip;
+        set
+        {
+            if (Set(ref _memoryTooltip, value))
+            {
+                Notify(nameof(TooltipText));
+            }
+        }
+    }
+
+    /// <summary>
+    /// The one-line tooltip surface (state label + memory digits). It is bound on the
+    /// tab row itself because a ToolTip popup is outside the logical tree and would
+    /// not see this row's DataContext.
+    /// </summary>
+    public string TooltipText => $"状态：{StateLabel}\n{MemoryTooltip}";
+
+    private bool Set<T>(ref T field, T value, [System.Runtime.CompilerServices.CallerMemberName] string? propertyName = null)
     {
         if (EqualityComparer<T>.Default.Equals(field, value))
         {
-            return;
+            return false;
         }
 
         field = value;
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+        Notify(propertyName);
+        return true;
     }
+
+    private void Notify(string? propertyName) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
 }
 
 /// <summary>Bookmark-bar row; <see cref="Url"/> is passed to navigation on click.</summary>
