@@ -22,7 +22,7 @@
 `dotnet test tests/Skiff.Core.Tests` → **368/368 通过**（340 基线 + NewWindowPolicy 8 + TabStripDiff 14 + Lifecycle 修订净增 4 + monitor 契约 2）。
 `dotnet build Skiff.slnx` → 0 警告 0 错误。
 
-monitor.js 另做 DOM-stub 功能冒烟（bundled Node，脚本存 SDD 工作区）：
+monitor.js 另做 DOM-stub 功能冒烟（bundled Node，脚本存 `D:\DSH_test\skiff-newwindow\monitor-cadence-smoke.js`）：
 - 可见：10 tick = 10 次布局扫描（行为不变）；
 - 隐藏有缓存：20 tick 仅 4 次选择器/rect/表单扫描（**-80%**），player 消息仍 20 条；
 - 隐藏暂停/恢复：audio 信号下一 tick 即上报（豁免及时）；
@@ -50,6 +50,13 @@ drill 期间曾出现 runner 挂起：根因为 PS 5.1 `ConvertTo-Json` 对 `Get
 - `window.open` 的 WindowFeatures/name 忽略：一律新标签，不支持命名窗口复用与弹窗尺寸（个人自用浏览器无弹窗基础设施）。
 - 压力升级阈值沿用 `MemoryPressureFraction=0.15`（LifecycleEngine 常量，本次未动）。
 
-## 6. 结论
+## 6. 终审（fresh reviewer，全分支 900819a..ab5dd7a）
+
+- 复核：build 0 警告 0 错误、368/368、冒烟重跑全过；SDK NewWindow 顺序契约逐字核对通过；Review Focus 五项逐项核查。
+- **Finding 1（Important，已修）**：隐藏起始文档首 tick 漏扫表单 → 先报 form:false，压力升级下可能在豁免到达前冻结+丢弃带草稿的恢复标签。修复：`fullScan = !hidden || tickCount === 1 || …`（首 tick 强制全扫描）。TDD：契约测试 + 冒烟场景 B（隐藏起始+预填表单）先 RED 后 GREEN；全量 368/368。
+- Minor 延迟（携带清单见 workspace 交接补记）：① rollback re-adopt 重复挂 NewWindowRequested（极罕见路径，一次点击双开标签；建议 ConditionalWeakTable 幂等守卫，顺带修既有 AcceleratorKeyPressed 重复）；② 2s 导航兜底对 about:blank 目标可能抹掉 opener 写入内容（建议 blank 目标跳过兜底）；③ 新窗口失败路径 entry.TheaterCrop 未置空（closed core 无事件，实际无害）。
+- 结论：**Safe to merge with fixes** → Important 已修，无 Critical。
+
+## 7. 结论
 
 新窗口问题根因修复并真机验证；高内存流畅度三项优化（UI 增量刷新 / 探针降频 / 压力加速回收）落地，测试与冒烟全绿。分支待合并（未 push）。

@@ -567,7 +567,10 @@
 
         function tick() {
             tickCount++;
-            const fullScan = !hidden || (tickCount % HIDDEN_RESCAN_TICKS === 0);
+            // The first tick always full-scans even when the document starts
+            // hidden (session-restored background tab): the form exemption must
+            // exist before the first lifecycle tick can demote the tab.
+            const fullScan = !hidden || tickCount === 1 || (tickCount % HIDDEN_RESCAN_TICKS === 0);
             reportPlayer(fullScan);
             reportSignals(fullScan);
             reportLongTasks();
