@@ -24,8 +24,9 @@ public static class LifecyclePolicy
     /// Priority: activation wins over everything; the media/content exemptions
     /// win over all demotion (the tab stays exactly where it is); otherwise the
     /// state follows elapsed hidden time using inclusive (≥) thresholds, never
-    /// moving back up while hidden. System memory pressure promotes an already
-    /// <see cref="TabLifecycleState.Frozen"/> tab to
+    /// moving back up while hidden. System memory pressure promotes a hidden
+    /// non-exempt tab to at least <see cref="TabLifecycleState.Frozen"/>, and an
+    /// already-<see cref="TabLifecycleState.Frozen"/> tab to
     /// <see cref="TabLifecycleState.Discarded"/>.
     /// </remarks>
     public static TabLifecycleState NextState(
@@ -50,9 +51,19 @@ public static class LifecyclePolicy
         // Time may deepen demotion but must never undo a state already earned.
         var target = (TabLifecycleState)Math.Max((int)current, (int)byTime);
 
-        if (s.SystemMemoryPressure && current == TabLifecycleState.Frozen)
+        if (s.SystemMemoryPressure)
         {
-            return TabLifecycleState.Discarded;
+            // Perf revision (2026-12-12 new-window-perf batch): under system
+            // memory pressure a hidden non-exempt tab reaches Frozen right away
+            // (the renderer parks and trims memory) instead of waiting out the
+            // time thresholds; an already-Frozen tab is released entirely.
+            // Exemptions above still win, so audible/pinned/form/capture/
+            // whitelisted tabs are never touched by pressure.
+            target = (TabLifecycleState)Math.Max((int)target, (int)TabLifecycleState.Frozen);
+            if (current == TabLifecycleState.Frozen)
+            {
+                return TabLifecycleState.Discarded;
+            }
         }
 
         return target;
