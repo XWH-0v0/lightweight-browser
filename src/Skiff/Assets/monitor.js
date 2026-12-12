@@ -36,6 +36,15 @@
 //     counted and their durations summed; the accumulated window is posted and
 //     reset on the tenth tick of the existing 1s interval.
 //
+// Hidden-document cadence (perf batch 2026-12-12): while document.visibilityState
+// is 'hidden', the layout-forcing work (main-video selector/rect scan and the
+// form visibility scan) runs only every HIDDEN_RESCAN_TICKS-th tick; between
+// rescans the cached main video (cheap isConnected re-check) supplies the player
+// message from plain property reads. A cache miss always rescans, so a hidden
+// hot-restart prewarm still discovers its player without extra delay. The audio
+// and capture signals stay on the 1s cadence (cheap, and the lifecycle
+// exemption must be timely). Becoming visible ticks immediately.
+//
 // Main-video selection (second-review revision): a known main-player selector wins;
 // otherwise the video with the largest rendered area wins, with small rendered
 // videos (homepage hover previews, thumbnails) ignored. That keeps an incidental
@@ -60,6 +69,28 @@
         }
         if (!isTopFrame) {
             return;
+        }
+
+        // ---- visibility-aware cadence -------------------------------------
+        let hidden = document.visibilityState === 'hidden';
+        let tickCount = 0;
+        const HIDDEN_RESCAN_TICKS = 5;
+        let cachedVideo = null;
+
+        try {
+            document.addEventListener('visibilitychange', function () {
+                const nowHidden = document.visibilityState === 'hidden';
+                if (nowHidden === hidden) {
+                    return;
+                }
+                hidden = nowHidden;
+                if (!hidden) {
+                    // Back in the foreground: refresh every signal right away.
+                    tick();
+                }
+            });
+        } catch (e) {
+            // Best effort; the periodic tick still works without the listener.
         }
 
         const MAIN_PLAYER_SELECTORS = [
@@ -166,9 +197,20 @@
             }
         }
 
-        function reportPlayer() {
+        // Between hidden rescans the cached element supplies the player state
+        // through plain property reads (no querySelectorAll/getBoundingClientRect,
+        // so no forced layout). A disconnected or missing cache always rescans.
+        function selectMainVideoCached(fullScan) {
+            if (!fullScan && cachedVideo && cachedVideo.isConnected) {
+                return cachedVideo;
+            }
+            cachedVideo = selectMainVideo();
+            return cachedVideo;
+        }
+
+        function reportPlayer(fullScan) {
             try {
-                const video = selectMainVideo();
+                const video = selectMainVideoCached(fullScan);
                 if (!video) {
                     return;
                 }
@@ -477,8 +519,14 @@
             postMessage({ type: 'longtask', count: count, totalMs: totalMs });
         }
 
-        function reportSignals() {
-            refreshFormSignal();
+        function reportSignals(fullScan) {
+            // The form scan forces layout (getClientRects/getComputedStyle per
+            // editable); hidden documents run it only on rescan ticks. Audio
+            // and capture are cheap property reads and stay every-tick so the
+            // lifecycle exemptions remain timely.
+            if (fullScan) {
+                refreshFormSignal();
+            }
             refreshCaptureSignal();
             refreshAudibleSignal();
 
@@ -518,8 +566,10 @@
         };
 
         function tick() {
-            reportPlayer();
-            reportSignals();
+            tickCount++;
+            const fullScan = !hidden || (tickCount % HIDDEN_RESCAN_TICKS === 0);
+            reportPlayer(fullScan);
+            reportSignals(fullScan);
             reportLongTasks();
         }
 
