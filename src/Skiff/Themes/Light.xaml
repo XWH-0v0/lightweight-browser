@@ -1,0 +1,31 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!--
+        Light theme palette (Chrome reference values). Every brush key here has
+        an exact counterpart in Dark.xaml, so ThemeManager can swap the merged
+        theme dictionary in place without touching Controls.xaml or Icons.xaml.
+    -->
+
+    <SolidColorBrush x:Key="WindowBg" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="TabStripBg" Color="#DEE1E6" />
+    <SolidColorBrush x:Key="TabActiveBg" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="TabInactiveBg" Color="#E8EAED" />
+    <SolidColorBrush x:Key="TabHoverBg" Color="#F1F3F4" />
+    <SolidColorBrush x:Key="ToolbarBg" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="OmniboxBg" Color="#F1F3F4" />
+    <SolidColorBrush x:Key="OmniboxBorder" Color="#DADCE0" />
+    <SolidColorBrush x:Key="TextPrimary" Color="#202124" />
+    <SolidColorBrush x:Key="TextSecondary" Color="#5F6368" />
+    <SolidColorBrush x:Key="TextDisabled" Color="#9AA0A6" />
+    <SolidColorBrush x:Key="BorderSubtle" Color="#DADCE0" />
+    <SolidColorBrush x:Key="Accent" Color="#1A73E8" />
+    <SolidColorBrush x:Key="AccentText" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="HoverOverlay" Color="#14000000" />
+    <SolidColorBrush x:Key="PressedOverlay" Color="#24000000" />
+    <SolidColorBrush x:Key="BubbleBg" Color="#F1F3F4" />
+    <SolidColorBrush x:Key="Danger" Color="#D93025" />
+    <SolidColorBrush x:Key="IconFill" Color="#5F6368" />
+    <SolidColorBrush x:Key="Separator" Color="#DADCE0" />
+
+</ResourceDictionary>

@@ -1,0 +1,30 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!--
+        Dark theme palette. Key-for-key identical to Light.xaml; only the colours
+        differ. ThemeManager swaps this dictionary for Light.xaml in place.
+    -->
+
+    <SolidColorBrush x:Key="WindowBg" Color="#202124" />
+    <SolidColorBrush x:Key="TabStripBg" Color="#202124" />
+    <SolidColorBrush x:Key="TabActiveBg" Color="#35363A" />
+    <SolidColorBrush x:Key="TabInactiveBg" Color="#292A2D" />
+    <SolidColorBrush x:Key="TabHoverBg" Color="#3C4043" />
+    <SolidColorBrush x:Key="ToolbarBg" Color="#35363A" />
+    <SolidColorBrush x:Key="OmniboxBg" Color="#202124" />
+    <SolidColorBrush x:Key="OmniboxBorder" Color="#5F6368" />
+    <SolidColorBrush x:Key="TextPrimary" Color="#E8EAED" />
+    <SolidColorBrush x:Key="TextSecondary" Color="#9AA0A6" />
+    <SolidColorBrush x:Key="TextDisabled" Color="#6B6F76" />
+    <SolidColorBrush x:Key="BorderSubtle" Color="#5F6368" />
+    <SolidColorBrush x:Key="Accent" Color="#8AB4F8" />
+    <SolidColorBrush x:Key="AccentText" Color="#202124" />
+    <SolidColorBrush x:Key="HoverOverlay" Color="#14FFFFFF" />
+    <SolidColorBrush x:Key="PressedOverlay" Color="#24FFFFFF" />
+    <SolidColorBrush x:Key="BubbleBg" Color="#35363A" />
+    <SolidColorBrush x:Key="Danger" Color="#F28B82" />
+    <SolidColorBrush x:Key="IconFill" Color="#9AA0A6" />
+    <SolidColorBrush x:Key="Separator" Color="#5F6368" />
+
+</ResourceDictionary>

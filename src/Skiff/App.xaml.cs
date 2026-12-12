@@ -2,6 +2,9 @@
 using System.Threading;
 using System.Windows;
 using System.Windows.Interop;
+using Skiff.Core;
+using Skiff.Core.Settings;
+using Skiff.Services;
 
 namespace Skiff;
 
@@ -51,6 +54,11 @@ public partial class App : Application
 
         base.OnStartup(e);
 
+        // The shell and every implicit control style read theme resources, so
+        // the persisted theme must be applied before the first window is
+        // created (otherwise the window would flash light and re-style).
+        ThemeManager.Initialize(SkiffSettings.Load(SkiffPaths.SettingsPath).Theme);
+
         var window = new MainWindow();
         MainWindow = window;
         window.Show();
@@ -58,6 +66,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        ThemeManager.Detach();
         _activationCts.Cancel();
         try
         {

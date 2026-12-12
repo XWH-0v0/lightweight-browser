@@ -3,5 +3,15 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:local="clr-namespace:Skiff">
     <Application.Resources>
+        <ResourceDictionary>
+            <!-- Merge order matters: Controls and Icons resolve brushes with
+                 DynamicResource, so the theme dictionary must be last and is the
+                 single dictionary ThemeManager swaps at runtime. -->
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="Themes/Controls.xaml" />
+                <ResourceDictionary Source="Themes/Icons.xaml" />
+                <ResourceDictionary Source="Themes/Light.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
     </Application.Resources>
 </Application>
