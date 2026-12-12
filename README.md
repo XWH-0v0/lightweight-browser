@@ -31,7 +31,7 @@ dotnet run --project src/Skiff
 dotnet publish src/Skiff -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
 ```
 
-单元测试（**340 cases**）与 M0 真机验证脚本按个人机器约定**保留在本地、不入 GitHub**（见下"仓库范围"）。本地跑测试：`dotnet test tests/Skiff.Core.Tests`。
+单元测试（**368 cases**）与 M0 真机验证脚本按个人机器约定**保留在本地、不入 GitHub**（见下"仓库范围"）。本地跑测试：`dotnet test tests/Skiff.Core.Tests`。
 
 ## 仓库范围
 
