@@ -7,7 +7,8 @@ namespace Skiff.Core.Settings;
 /// <summary>
 /// User-editable Skiff configuration: lifecycle and watchdog thresholds, the
 /// per-site unload whitelist, the tracker blocklist switch, the video/audio
-/// MSE buffer overrides and the governance "do not disturb" switch.
+/// MSE buffer overrides, the governance "do not disturb" switch and the UI
+/// theme.
 /// </summary>
 /// <remarks>
 /// <see cref="Whitelist"/> is a mutable <see cref="HashSet{T}"/> and the
@@ -24,7 +25,8 @@ public record SkiffSettings(
     int? MseVideoBufferMb,
     int? MseAudioBufferMb,
     bool FollowSystemProxy,
-    bool DoNotDisturb = false)
+    bool DoNotDisturb = false,
+    string Theme = "system")
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -33,10 +35,13 @@ public record SkiffSettings(
         WriteIndented = true,
     };
 
+    /// <summary>Canonical theme names, lower-case, as persisted in the JSON.</summary>
+    private static readonly string[] ThemeNames = ["system", "light", "dark"];
+
     /// <summary>
     /// Defaults: consumer lifecycle/watchdog thresholds, an empty whitelist,
     /// blocklist enabled, automatic MSE buffer sizing (null overrides), no
-    /// explicit system proxy following and governance active.
+    /// explicit system proxy following, governance active and the system theme.
     /// </summary>
     /// <remarks>
     /// A fresh instance is returned on every access so that mutating one
@@ -50,7 +55,8 @@ public record SkiffSettings(
         MseVideoBufferMb: null,
         MseAudioBufferMb: null,
         FollowSystemProxy: false,
-        DoNotDisturb: false);
+        DoNotDisturb: false,
+        Theme: "system");
 
     /// <summary>
     /// Loads settings from <paramref name="path"/>. A missing, empty or corrupt
@@ -107,7 +113,35 @@ public record SkiffSettings(
             dto.MseVideoBufferMb,
             dto.MseAudioBufferMb,
             dto.FollowSystemProxy ?? Default.FollowSystemProxy,
-            dto.DoNotDisturb ?? Default.DoNotDisturb);
+            dto.DoNotDisturb ?? Default.DoNotDisturb,
+            NormalizeTheme(dto.Theme));
+    }
+
+    /// <summary>
+    /// Normalizes a persisted or user-entered theme name: surrounding whitespace
+    /// is trimmed, <c>system</c>/<c>light</c>/<c>dark</c> are matched
+    /// case-insensitively and returned in their canonical lower-case form, and
+    /// anything else (null, blank or unknown) degrades to <c>system</c>. This is
+    /// a normalization, not a validation: a hand-edited file never fails to load
+    /// because of an unrecognized theme value.
+    /// </summary>
+    public static string NormalizeTheme(string? value)
+    {
+        var trimmed = value?.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            return "system";
+        }
+
+        foreach (var theme in ThemeNames)
+        {
+            if (string.Equals(trimmed, theme, StringComparison.OrdinalIgnoreCase))
+            {
+                return theme;
+            }
+        }
+
+        return "system";
     }
 
     /// <summary>
@@ -170,5 +204,6 @@ public record SkiffSettings(
         int? MseVideoBufferMb,
         int? MseAudioBufferMb,
         bool? FollowSystemProxy,
-        bool? DoNotDisturb);
+        bool? DoNotDisturb,
+        string? Theme);
 }

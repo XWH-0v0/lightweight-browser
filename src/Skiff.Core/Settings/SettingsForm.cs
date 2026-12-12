@@ -25,6 +25,7 @@ namespace Skiff.Core.Settings;
 /// <param name="MseAudioBufferMb">Audio MSE buffer cap in MiB; empty = official default.</param>
 /// <param name="FollowSystemProxy">Reserved M2 switch: follow the system proxy.</param>
 /// <param name="DoNotDisturb">Governance pause ("do not disturb").</param>
+/// <param name="Theme">UI theme name; normalized to system/light/dark on build.</param>
 public record SettingsFormData(
     string LowAfter,
     string FrozenAfter,
@@ -40,7 +41,8 @@ public record SettingsFormData(
     string MseVideoBufferMb,
     string MseAudioBufferMb,
     bool FollowSystemProxy,
-    bool DoNotDisturb);
+    bool DoNotDisturb,
+    string Theme = "system");
 
 /// <summary>
 /// Converts between <see cref="SkiffSettings"/> and <see cref="SettingsFormData"/>
@@ -83,7 +85,8 @@ public static class SettingsForm
             FormatOptionalMegabytes(settings.MseVideoBufferMb),
             FormatOptionalMegabytes(settings.MseAudioBufferMb),
             settings.FollowSystemProxy,
-            settings.DoNotDisturb);
+            settings.DoNotDisturb,
+            settings.Theme);
     }
 
     /// <summary>
@@ -148,7 +151,8 @@ public static class SettingsForm
             videoMb,
             audioMb,
             data.FollowSystemProxy,
-            data.DoNotDisturb);
+            data.DoNotDisturb,
+            SkiffSettings.NormalizeTheme(data.Theme));
         errors = Array.Empty<string>();
         return true;
     }
