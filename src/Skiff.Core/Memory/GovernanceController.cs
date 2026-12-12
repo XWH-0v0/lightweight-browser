@@ -63,6 +63,8 @@ public interface IGovernanceHost
 /// This is the logic extracted from <c>MainWindow</c> so it can be covered by
 /// Core tests. Guard order, the per-tab history pruning, the restart reason
 /// tokens and the fail-open system-memory semantics are unchanged.
+/// Callers guarantee thread affinity: <see cref="IGovernanceHost"/> members must
+/// be read on the UI thread (the shell implements them that way).
 /// </remarks>
 public sealed class GovernanceController
 {

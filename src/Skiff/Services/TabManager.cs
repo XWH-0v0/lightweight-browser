@@ -539,6 +539,10 @@ public sealed class TabManager : IDisposable
         {
             await core.ExecuteScriptAsync(
                 $"window.scrollTo(0, {scrollY.ToString(CultureInfo.InvariantCulture)});");
+            // Re-arm the debounced session save now that the offset is applied: a
+            // close before the next capture would otherwise persist the pre-restore
+            // value. Save itself never raises TabsChanged, so this cannot loop.
+            TabsChanged?.Invoke();
         }
         catch (Exception ex)
         {

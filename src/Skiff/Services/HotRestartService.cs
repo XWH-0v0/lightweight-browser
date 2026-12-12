@@ -598,7 +598,7 @@ public sealed class HotRestartService : IRestartServices, IDisposable
             var scrollY = 0;
             if (_tabs.GetCore(tabId) is { } core)
             {
-                scrollY = await ScrollCapture.CaptureAsync(core, ColdScrollCaptureTimeout) ?? 0;
+                scrollY = await ScrollCapture.CaptureAsync(core, ColdScrollCaptureTimeout, Log) ?? 0;
             }
 
             if (_tabs.GetController(tabId) is not null

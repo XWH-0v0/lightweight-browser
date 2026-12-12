@@ -9,7 +9,8 @@ namespace Skiff.Services;
 /// <c>ExecuteScriptAsync("window.scrollY")</c>. The script call is bounded so a
 /// suspended, wedged or script-blocking page can never stall the caller (the
 /// lifecycle tick or the debounced session save). Shared by
-/// <see cref="LifecycleEngine"/> (pre-discard capture) and the session writer.
+/// <see cref="LifecycleEngine"/> (pre-discard capture), the session writer and the
+/// cold-restart path (<see cref="HotRestartService"/>).
 /// </summary>
 public static class ScrollCapture
 {

@@ -1,4 +1,3 @@
-using System.ComponentModel;
 using System.Diagnostics;
 using System.Management;
 using Skiff.Core.Memory;
@@ -61,7 +60,7 @@ public static class ProcessKillService
             // An int is interpolated into the WQL text, so the query has no
             // injectable surface; a failed query means the kind is unknown and
             // the guard refuses rather than guessing.
-            var liveKind = ClassifyLiveKind(QueryCommandLine(pid));
+            var liveKind = ProcessKindClassifier.ByLiveCommandLine(QueryCommandLine(pid));
 
             var decision = ProcessKillGuard.Evaluate(
                 sampledKind,
@@ -93,10 +92,11 @@ public static class ProcessKillService
         {
             return process.ProcessName;
         }
-        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException)
+        catch (Exception ex)
         {
             // The process exited while the kill was in flight, or its identity is
-            // unreadable; either way the guard must refuse.
+            // unreadable; either way the guard must refuse. No exception is allowed
+            // to escape into the awaited Task.Run (the view handler is async void).
             Debug.WriteLine($"[mem] cannot read live process name: {ex.GetType().Name}: {ex.Message}");
             return null;
         }
@@ -108,8 +108,10 @@ public static class ProcessKillService
         {
             return new DateTimeOffset(process.StartTime);
         }
-        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException)
+        catch (Exception ex)
         {
+            // Fail-safe: an unreadable start time leaves the identity unverifiable
+            // and the guard refuses. Never let the exception fault the Task.Run.
             Debug.WriteLine($"[mem] cannot read live process start time: {ex.GetType().Name}: {ex.Message}");
             return null;
         }
@@ -139,22 +141,5 @@ public static class ProcessKillService
             Debug.WriteLine($"[mem] command-line query failed for pid {pid}: {ex.GetType().Name}: {ex.Message}");
             return null;
         }
-    }
-
-    private static ProcessKind? ClassifyLiveKind(string? commandLine)
-    {
-        if (string.IsNullOrWhiteSpace(commandLine))
-        {
-            return null;
-        }
-
-        if (!commandLine.Contains("--type=", StringComparison.OrdinalIgnoreCase))
-        {
-            // The Chromium browser main process carries no --type switch. It
-            // must never fall through to Other (which the guard would allow).
-            return ProcessKind.Browser;
-        }
-
-        return ProcessKindClassifier.ByCommandLine(commandLine);
     }
 }

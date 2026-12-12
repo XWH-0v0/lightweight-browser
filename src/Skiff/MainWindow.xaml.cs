@@ -826,11 +826,16 @@ public partial class MainWindow : Window, IGovernanceHost
 
                     try
                     {
-                        tabs.CreateTab(
+                        // Seed the cache with the value being restored: a close
+                        // before the first successful capture would otherwise
+                        // persist a fabricated 0 and lose the position again.
+                        var scrollY = ScrollOffsetCache.Clamp(tab.ScrollY);
+                        var record = tabs.CreateTab(
                             tab.Url,
                             tab.IsPinned,
                             tab.TheaterCropped,
-                            ScrollOffsetCache.Clamp(tab.ScrollY));
+                            scrollY);
+                        _scrollCache.Update(record.TabId, scrollY);
                         restored++;
                     }
                     catch (ArgumentException)
@@ -1367,7 +1372,7 @@ public partial class MainWindow : Window, IGovernanceHost
     /// <summary>
     /// One frozen brush per lifecycle state, built once on the UI thread: a state
     /// dot must not allocate a new <see cref="BrushConverter"/> conversion on each
-    /// 10s HUD refresh.
+    /// 10s HUD refresh. UI thread only: callers must be thread-affine to the shell.
     /// </summary>
     private static readonly Dictionary<TabLifecycleState, Brush> StateBrushCache = new();
 

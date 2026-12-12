@@ -34,4 +34,29 @@ public static class ProcessKindClassifier
 
         return ProcessKind.Other;
     }
+
+    /// <summary>
+    /// Classifies a live process from its full command line for the kill guard.
+    /// <c>null</c>/blank means the command line could not be read, so the kind is
+    /// unknown (<c>null</c>) and the guard refuses to kill. A command line without
+    /// any <c>--type=</c> switch is the Chromium browser main process: it must map
+    /// to <see cref="ProcessKind.Browser"/> and never fall through to
+    /// <see cref="ProcessKind.Other"/> (which the guard would allow). Every other
+    /// command line delegates to <see cref="ByCommandLine"/>.
+    /// </summary>
+    /// <param name="commandLine">Full command line of the live process, or <c>null</c> when unreadable.</param>
+    public static ProcessKind? ByLiveCommandLine(string? commandLine)
+    {
+        if (string.IsNullOrWhiteSpace(commandLine))
+        {
+            return null;
+        }
+
+        if (!commandLine.Contains("--type=", StringComparison.OrdinalIgnoreCase))
+        {
+            return ProcessKind.Browser;
+        }
+
+        return ByCommandLine(commandLine);
+    }
 }
