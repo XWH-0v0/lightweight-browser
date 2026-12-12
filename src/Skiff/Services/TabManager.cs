@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using Microsoft.Web.WebView2.Core;
+using Skiff.Core.Navigation;
 using DrawingRectangle = System.Drawing.Rectangle;
 
 namespace Skiff.Services;
@@ -133,6 +134,20 @@ public sealed class TabManager : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(url);
         ThrowIfDisposed();
 
+        var entry = AddEntry(url, isPinned, theaterCropped, scrollY);
+        _ = InitializeTabAsync(entry);
+        return entry.Record;
+    }
+
+    /// <summary>
+    /// Creates the tab entry (id, record, list slot, first-tab activation) and
+    /// fires <see cref="TabsChanged"/> WITHOUT starting controller
+    /// initialization. Shared by <see cref="CreateTab(string,bool,bool,int)"/>
+    /// and the new-window path, which initializes its controller itself because
+    /// the SDK hands the unnavigated CoreWebView2 to the runtime.
+    /// </summary>
+    private TabEntry AddEntry(string url, bool isPinned, bool theaterCropped, int scrollY)
+    {
         var entry = new TabEntry(new TabRecord(Guid.NewGuid().ToString("N"), url, isPinned, theaterCropped))
         {
             Title = url,
@@ -146,8 +161,7 @@ public sealed class TabManager : IDisposable
 
         Log($"tab {entry.Record.TabId} created: {url} (pinned={isPinned}, theater={theaterCropped})");
         TabsChanged?.Invoke();
-        _ = InitializeTabAsync(entry);
-        return entry.Record;
+        return entry;
     }
 
     /// <summary>
@@ -790,7 +804,169 @@ public sealed class TabManager : IDisposable
         // so a tab that started on about:blank is attributable once it loads.
         core.NavigationCompleted += (_, _) => TryCaptureMainFrameId(entry, core);
         core.DocumentTitleChanged += (_, _) => OnTitleChanged(entry);
+        // Every new-window request (target=_blank anchors, window.open) becomes
+        // a tab in this window. Without this handler WebView2's default is a
+        // stray top-level popup window — the bilibili "windows keep piling up"
+        // bug. Attached here so initial creation, rebuild and hot-restart
+        // adoption all cover it.
+        core.NewWindowRequested += (_, e) => OnNewWindowRequested(e);
         controller.AcceleratorKeyPressed += (_, e) => OnAcceleratorKeyPressed(entry, e);
+    }
+
+    /// <summary>
+    /// Grace period for the runtime to start navigating the CoreWebView2 handed
+    /// to <c>NewWindowRequestedEventArgs.NewWindow</c> before the fallback
+    /// navigation fires (see <see cref="WatchNewWindowNavigationAsync"/>).
+    /// </summary>
+    private static readonly TimeSpan NewWindowNavigationGrace = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// Routes one new-window request into a new foreground tab of this window.
+    /// The deferral keeps the opener's script blocked until the new tab's
+    /// controller exists, so <c>window.open</c> still returns a live WindowProxy
+    /// (sites that write into the opened window keep working).
+    /// </summary>
+    private void OnNewWindowRequested(CoreWebView2NewWindowRequestedEventArgs e)
+    {
+        e.Handled = true;
+        if (_disposed)
+        {
+            return;
+        }
+
+        var uri = NewWindowPolicy.ResolveTargetUri(e.Uri);
+        var entry = AddEntry(uri, isPinned: false, theaterCropped: false, scrollY: 0);
+        ActivateTab(entry.Record.TabId);
+        var deferral = e.GetDeferral();
+        _ = InitializeNewWindowTabAsync(entry, uri, e, deferral);
+    }
+
+    /// <summary>
+    /// Initializes the tab created for a new-window request. SDK ordering
+    /// contract: the document-created script must be installed BEFORE setting
+    /// <c>e.NewWindow</c>, the WebResourceRequested filter AFTER it, and the
+    /// provided CoreWebView2 must be unnavigated — the runtime navigates it to
+    /// the requested URI once the deferral completes. Every exit path completes
+    /// the deferral; a failure must never leave the opener's script blocked.
+    /// </summary>
+    private async Task InitializeNewWindowTabAsync(
+        TabEntry entry,
+        string uri,
+        CoreWebView2NewWindowRequestedEventArgs e,
+        CoreWebView2Deferral deferral)
+    {
+        CoreWebView2Controller? controller = null;
+        MonitorScript? monitor = null;
+        try
+        {
+            controller = await WebView2Host.CreateUnnavigatedControllerAsync(_surface.BrowserHostHwnd);
+            ApplyHostBackground(controller);
+            if (entry.Closed || _disposed)
+            {
+                CloseController(controller);
+                return;
+            }
+
+            var core = controller.CoreWebView2
+                ?? throw new InvalidOperationException("WebView2 controller has no CoreWebView2 instance.");
+            monitor = new MonitorScript(core);
+            await monitor.InstallAsync();
+            if (entry.Closed || _disposed)
+            {
+                monitor.Dispose();
+                CloseController(controller);
+                return;
+            }
+
+            entry.Controller = controller;
+            entry.Monitor = monitor;
+            entry.TheaterCrop = new TheaterCropInjector(core, _log);
+            AttachControllerEvents(entry, controller);
+            ApplyGeometry(controller);
+            e.NewWindow = core;
+            EnsureRequestBlocker(core, entry.Record.TabId);
+            if (IsActive(entry))
+            {
+                // A user-clicked link focuses the new tab (Chrome parity); a
+                // script-opened window must not steal focus from the shell.
+                ShowController(entry, moveFocus: e.IsUserInitiated);
+            }
+            else
+            {
+                controller.IsVisible = false;
+            }
+
+            entry.Title = TitleFrom(core, entry.Record.Url);
+            Log($"tab {entry.Record.TabId} opened from new-window request: {uri}");
+            TabsChanged?.Invoke();
+            _ = WatchNewWindowNavigationAsync(entry, core, uri);
+        }
+        catch (Exception ex)
+        {
+            Log($"tab {entry.Record.TabId} new-window initialization failed: {ex.GetType().Name}: {ex.Message}");
+            if (monitor is not null)
+            {
+                try
+                {
+                    monitor.Dispose();
+                }
+                catch (Exception monitorEx)
+                {
+                    Log($"tab {entry.Record.TabId} new-window monitor dispose failed: {monitorEx.Message}");
+                }
+            }
+
+            CloseController(controller);
+            if (!entry.Closed && !_disposed)
+            {
+                entry.Controller = null;
+                entry.Monitor = null;
+                entry.Title = "初始化失败";
+                TabsChanged?.Invoke();
+            }
+        }
+        finally
+        {
+            deferral.Complete();
+        }
+    }
+
+    /// <summary>
+    /// Safety net for the new-window path: the runtime is expected to navigate
+    /// the provided <c>e.NewWindow</c> itself; if no navigation started within
+    /// the grace period the tab would sit on a dead blank page, so navigate it
+    /// to the resolved URI. Best effort and logged when it fires.
+    /// </summary>
+    private async Task WatchNewWindowNavigationAsync(TabEntry entry, CoreWebView2 core, string uri)
+    {
+        var navigated = false;
+        void OnStarting(object? sender, CoreWebView2NavigationStartingEventArgs args) => navigated = true;
+        core.NavigationStarting += OnStarting;
+        try
+        {
+            // No ConfigureAwait: the continuation must stay on the UI thread
+            // that owns the controller.
+            await Task.Delay(NewWindowNavigationGrace);
+        }
+        finally
+        {
+            core.NavigationStarting -= OnStarting;
+        }
+
+        if (navigated || entry.Closed || _disposed || !ReferenceEquals(entry.Controller?.CoreWebView2, core))
+        {
+            return;
+        }
+
+        Log($"tab {entry.Record.TabId} new-window navigation did not start; fallback navigate to {uri}");
+        try
+        {
+            core.Navigate(uri);
+        }
+        catch (Exception ex)
+        {
+            Log($"tab {entry.Record.TabId} new-window fallback navigate failed: {ex.GetType().Name}: {ex.Message}");
+        }
     }
 
     /// <summary>

@@ -81,6 +81,20 @@ public static class WebView2Host
     }
 
     /// <summary>
+    /// Creates a controller on the given window handle WITHOUT navigating it.
+    /// The new-window→tab path hands this controller's CoreWebView2 to
+    /// <c>NewWindowRequestedEventArgs.NewWindow</c>, which the SDK requires to
+    /// be unnavigated: the runtime itself performs the navigation to the
+    /// requested URI once the event's deferral completes. Must be called on the
+    /// UI thread that owns <paramref name="hwnd"/>.
+    /// </summary>
+    public static async Task<CoreWebView2Controller> CreateUnnavigatedControllerAsync(IntPtr hwnd)
+    {
+        var environment = await EnsureEnvironmentAsync();
+        return await environment.CreateCoreWebView2ControllerAsync(hwnd);
+    }
+
+    /// <summary>
     /// Creates a controller on the given window handle and navigates it to
     /// <paramref name="url"/>. Used by raw-HWND hosting paths such as hot restart.
     /// <paramref name="configureCore"/> runs after the controller exists and
