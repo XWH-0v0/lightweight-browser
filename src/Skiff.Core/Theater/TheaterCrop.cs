@@ -91,6 +91,17 @@ public static class TheaterCrop
     /// in the page's main world, so it survives navigation when registered with
     /// <c>AddScriptToExecuteOnDocumentCreatedAsync</c>.
     /// </summary>
+    /// <remarks>
+    /// Only the top frame may inject: the document-created registration fires in
+    /// every frame, while the disable path (<c>ExecuteScriptAsync</c>) only
+    /// reaches the main frame, so a sub-frame injection would be an unremovable
+    /// leftover. The pending DOMContentLoaded listener races a user disable and
+    /// therefore re-checks <c>window.__skiffCropOff</c> before doing any work.
+    /// When every known player container reports zero client rects (an ancestor
+    /// is <c>display: none</c>, which the keep rule cannot rescue) the script
+    /// fails open and removes its own style element instead of leaving a broken
+    /// page.
+    /// </remarks>
     public static string EnableScript { get; } = BuildEnableScript();
 
     /// <summary>Script that removes the style element from the live document.</summary>
@@ -100,21 +111,35 @@ public static class TheaterCrop
     {
         // JSON-encode the CSS so quotes/newlines cannot break the JavaScript
         // string literal; the id is a compile-time constant without quotes.
+        // The keep selectors travel as a JSON array generated from the single
+        // source of truth, so CSS and script cannot drift apart.
         // The injector tolerates both a document that already has a root element
         // and the document-created moment where it does not yet: the style is
         // then created/updated again on DOMContentLoaded (or by the shell's
         // navigation-completed re-apply), so a missing root never throws.
         var cssLiteral = JsonSerializer.Serialize(Css);
+        var keepLiteral = JsonSerializer.Serialize(PlayerKeepSelectors);
         return "(() => {"
+            + "if (window.top !== window.self) { return; }"
+            + "window.__skiffCropOff = false;"
             + "const id = '" + StyleElementId + "';"
             + "const css = " + cssLiteral + ";"
+            + "const keep = " + keepLiteral + ";"
             + "const inject = () => {"
+            + "if (window.__skiffCropOff) { return; }"
             + "let el = document.getElementById(id);"
             + "if (!el) { el = document.createElement('style'); el.id = id;"
             + "const root = document.head || document.documentElement;"
             + "if (root) { root.appendChild(el); } }"
             + "if (el) { el.textContent = css; }"
+            + "const players = [];"
+            + "for (const s of keep) { const found = document.querySelector(s); if (found) { players.push(found); } }"
+            + "if (players.length > 0 && players.every(p => p.getClientRects().length === 0)) {"
+            + "const style = document.getElementById(id);"
+            + "if (style) { style.remove(); }"
+            + "}"
             + "};"
+            + "window.__skiffCropInject = inject;"
             + "inject();"
             + "document.addEventListener('DOMContentLoaded', inject, { once: true });"
             + "})();";
@@ -122,6 +147,15 @@ public static class TheaterCrop
 
     private static string BuildDisableScript() =>
         "(() => {"
+        // Same frame rule as EnableScript: never run in a sub-frame.
+        + "if (window.top !== window.self) { return; }"
+        // Set the flag first: a pending DOMContentLoaded injector must see it as
+        // soon as this script starts, and drop before touching the DOM.
+        + "window.__skiffCropOff = true;"
+        + "if (window.__skiffCropInject) {"
+        + "document.removeEventListener('DOMContentLoaded', window.__skiffCropInject);"
+        + "delete window.__skiffCropInject;"
+        + "}"
         + "const el = document.getElementById('" + StyleElementId + "');"
         + "if (el) { el.remove(); }"
         + "})();";
