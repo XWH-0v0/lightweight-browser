@@ -20,6 +20,7 @@ using Skiff.Core.Memory;
 using Skiff.Core.Restart;
 using Skiff.Core.Session;
 using Skiff.Core.Settings;
+using Skiff.Core.Shell;
 using Skiff.Services;
 using Skiff.Views;
 
@@ -348,6 +349,14 @@ public partial class MainWindow : Window, IGovernanceHost
         ScheduleSessionSave();
     }
 
+    /// <summary>
+    /// Incremental tab-strip refresh: <see cref="TabStripDiff"/> reconciles the
+    /// rendered rows with the tab list (Remove/Insert/Move only), surviving rows
+    /// are updated in place through INotifyPropertyChanged, and the coarse
+    /// per-tick facts go through <see cref="RefreshTabBadges"/>. The old
+    /// Clear+rebuild regenerated every row container on every TabsChanged burst
+    /// (SPA URL/title changes), which visibly janked the shell with many tabs.
+    /// </summary>
     private void RefreshTabStrip()
     {
         if (_tabs is null)
@@ -358,47 +367,79 @@ public partial class MainWindow : Window, IGovernanceHost
         var activeId = _tabs.ActiveTabId;
         var activeChanged = !string.Equals(activeId, _renderedActiveTabId, StringComparison.Ordinal);
 
-        _tabItems.Clear();
-        foreach (var tab in _tabs.Tabs)
+        var desired = _tabs.Tabs;
+        var ops = TabStripDiff.Compute(
+            _tabItems.Select(item => item.TabId).ToArray(),
+            desired.Select(tab => tab.TabId).ToArray());
+        foreach (var op in ops)
         {
-            var title = _tabs.GetTitle(tab.TabId);
-            if (string.IsNullOrWhiteSpace(title))
+            switch (op.Kind)
             {
-                title = tab.Url;
+                case TabStripOpKind.Remove:
+                    var stale = _tabItems.FirstOrDefault(item => item.TabId == op.TabId);
+                    if (stale is not null)
+                    {
+                        _tabItems.Remove(stale);
+                    }
+
+                    break;
+                case TabStripOpKind.Insert:
+                    var inserted = desired.First(tab => tab.TabId == op.TabId);
+                    _tabItems.Insert(op.Index, CreateTabItem(inserted, activeId));
+                    break;
+                case TabStripOpKind.Move:
+                    var from = -1;
+                    for (var i = 0; i < _tabItems.Count; i++)
+                    {
+                        if (_tabItems[i].TabId == op.TabId)
+                        {
+                            from = i;
+                            break;
+                        }
+                    }
+
+                    if (from >= 0 && from != op.Index)
+                    {
+                        _tabItems.Move(from, op.Index);
+                    }
+
+                    break;
             }
-
-            var state = _lifecycle?.GetState(tab.TabId) ?? TabLifecycleState.Active;
-
-            // The pin marker is an icon binding now (Title no longer carries 📌);
-            // memory digits and the lifecycle label live in the tooltip.
-            _tabItems.Add(new TabItemViewModel(
-                tab.TabId,
-                title,
-                tab.IsPinned,
-                tab.TabId == activeId,
-                tab.IsTheaterCropped,
-                state,
-                TabBadge.StateLabel(state),
-                ResolveMemoryTooltip(tab.TabId),
-                ResolveIsAudible(tab.TabId)));
         }
+
+        // Surviving rows: update the record-backed facts in place. State,
+        // tooltip and audibility are RefreshTabBadges' job (same INPC path).
+        for (var i = 0; i < desired.Count && i < _tabItems.Count; i++)
+        {
+            var tab = desired[i];
+            var item = _tabItems[i];
+            item.Title = TitleForTab(tab);
+            item.IsPinned = tab.IsPinned;
+            item.IsActive = tab.TabId == activeId;
+            item.IsTheaterCropped = tab.IsTheaterCropped;
+        }
+
+        RefreshTabBadges();
 
         _renderedActiveTabId = activeId;
 
         var active = _tabs.ActiveTab;
         if (active is null)
         {
-            Title = "轻舟 Skiff";
+            SetWindowTitle("轻舟 Skiff");
         }
         else
         {
             var activeTitle = _tabs.GetTitle(active.TabId);
-            Title = string.IsNullOrWhiteSpace(activeTitle)
+            SetWindowTitle(string.IsNullOrWhiteSpace(activeTitle)
                 ? "轻舟 Skiff"
-                : $"{activeTitle} - 轻舟 Skiff";
+                : $"{activeTitle} - 轻舟 Skiff");
 
             // Do not clobber what the user is typing; activation always refreshes.
-            if (activeChanged || !AddressBar.IsKeyboardFocusWithin)
+            // The equality guard keeps a same-URL refresh from resetting the
+            // caret/selection of an unfocused address bar.
+            if ((activeChanged || !AddressBar.IsKeyboardFocusWithin)
+                && !string.Equals(AddressBar.Text, active.Url, StringComparison.Ordinal))
             {
                 AddressBar.Text = active.Url;
             }
@@ -406,6 +447,39 @@ public partial class MainWindow : Window, IGovernanceHost
 
         UpdateNavButtons();
         UpdateStar();
+    }
+
+    private string TitleForTab(TabRecord tab)
+    {
+        var title = _tabs?.GetTitle(tab.TabId);
+        return string.IsNullOrWhiteSpace(title) ? tab.Url : title;
+    }
+
+    private void SetWindowTitle(string title)
+    {
+        if (!string.Equals(Title, title, StringComparison.Ordinal))
+        {
+            Title = title;
+        }
+    }
+
+    /// <summary>
+    /// Builds one row view-model for a newly inserted tab (the only path that
+    /// still constructs a container; surviving rows are never rebuilt).
+    /// </summary>
+    private TabItemViewModel CreateTabItem(TabRecord tab, string? activeId)
+    {
+        var state = _lifecycle?.GetState(tab.TabId) ?? TabLifecycleState.Active;
+        return new TabItemViewModel(
+            tab.TabId,
+            TitleForTab(tab),
+            tab.IsPinned,
+            tab.TabId == activeId,
+            tab.IsTheaterCropped,
+            state,
+            TabBadge.StateLabel(state),
+            ResolveMemoryTooltip(tab.TabId),
+            ResolveIsAudible(tab.TabId));
     }
 
     private void TabItem_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
@@ -1822,11 +1896,12 @@ public partial class MainWindow : Window, IGovernanceHost
 }
 
 /// <summary>
-/// Tab-strip row. Rebuilt from <see cref="TabManager.Tabs"/> on every change; the
-/// coarse per-tick facts (audibility, lifecycle state, tooltip text) are updated in
-/// place through <see cref="INotifyPropertyChanged"/> by
-/// <c>MainWindow.RefreshTabBadges</c>. The tab no longer shows a memory number or a
-/// state dot — both moved into the tooltip and the sleeping-title dim.
+/// Tab-strip row. Reconciled incrementally against <see cref="TabManager.Tabs"/>
+/// (TabStripDiff): only new tabs construct a row; every fact of a surviving row
+/// (title, pin, active, crop, audibility, lifecycle state, tooltip text) updates
+/// in place through <see cref="INotifyPropertyChanged"/>. The tab no longer shows
+/// a memory number or a state dot — both moved into the tooltip and the
+/// sleeping-title dim.
 /// </summary>
 public sealed class TabItemViewModel : INotifyPropertyChanged
 {
@@ -1834,6 +1909,10 @@ public sealed class TabItemViewModel : INotifyPropertyChanged
     private TabLifecycleState _lifecycleState;
     private string _stateLabel;
     private string _memoryTooltip;
+    private string _title;
+    private bool _isPinned;
+    private bool _isActive;
+    private bool _isTheaterCropped;
 
     public TabItemViewModel(
         string tabId,
@@ -1849,7 +1928,7 @@ public sealed class TabItemViewModel : INotifyPropertyChanged
         TabId = tabId;
 
         // Pinned tabs are marked by the pin icon binding, not by a title prefix.
-        Title = title;
+        _title = title;
         IsPinned = isPinned;
         IsActive = isActive;
         IsTheaterCropped = isTheaterCropped;
@@ -1863,14 +1942,31 @@ public sealed class TabItemViewModel : INotifyPropertyChanged
 
     public string TabId { get; }
 
-    public string Title { get; }
+    /// <summary>Page title (falls back to the URL); updated in place on refresh.</summary>
+    public string Title
+    {
+        get => _title;
+        set => Set(ref _title, value);
+    }
 
-    public bool IsPinned { get; }
+    public bool IsPinned
+    {
+        get => _isPinned;
+        set => Set(ref _isPinned, value);
+    }
 
-    public bool IsActive { get; }
+    public bool IsActive
+    {
+        get => _isActive;
+        set => Set(ref _isActive, value);
+    }
 
     /// <summary>Whether the tab's theatrical crop (剧场裁剪) is enabled.</summary>
-    public bool IsTheaterCropped { get; }
+    public bool IsTheaterCropped
+    {
+        get => _isTheaterCropped;
+        set => Set(ref _isTheaterCropped, value);
+    }
 
     /// <summary>Whether the tab is currently producing audio (speaker icon).</summary>
     public bool IsAudible
